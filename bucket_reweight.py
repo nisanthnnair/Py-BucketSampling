@@ -146,19 +146,23 @@ class InputReader:
         self._i = 0
 
     def _advance(self) -> str | None:
+        # Return the next record's content with any trailing '#...' comment
+        # stripped.  Blank lines AND comment-only lines are skipped entirely, so
+        # every read from the input transparently ignores text after '#'.
         while self._i < len(self._lines):
             raw = self._lines[self._i]
             self._i += 1
-            if raw.strip() == "":
+            content = raw.split("#", 1)[0]
+            if content.strip() == "":
                 continue
-            return raw
+            return content
         return None
 
     def tokens(self, label: str) -> list[str]:
         raw = self._advance()
         if raw is None:
             sys.exit(f"!!ERROR: unexpected end of input while reading {label}")
-        return raw.split("#", 1)[0].split()
+        return raw.split()
 
     def raw_line(self) -> str | None:
         return self._advance()
@@ -659,16 +663,27 @@ def run_reweight(inp_path: Path, root: Path, verbose: bool) -> int:
 
     s1_grid = gridmin1 + np.arange(ngrid1) * dgrid1
 
+    # Align the 1D free-energy minimum to zero (over the printed grid points).
+    fmin1 = float(np.min(fes1[:ngrid1 - 1])) if ngrid1 > 1 else 0.0
+    fes1_aligned = fes1 - fmin1
+    print(f" (Info) Lowest 1D free energy = {fmin1:.8f} kJ/mol (subtracted to set min=0)")
+
     print(" (Info) Grid points along the bucket CV (trapezoidal mean-force integration):")
     for ibin in range(ngrid1 - 1):
-        print(f"   bin {ibin + 1:6d}   s = {s1_grid[ibin]:16.8f}   F = {fes1[ibin]:16.8f}")
+        print(f"   bin {ibin + 1:6d}   s = {s1_grid[ibin]:16.8f}   F = {fes1_aligned[ibin]:16.8f}")
 
     with (Path.cwd() / "fes_along_bucket.dat").open("w") as fh:
         for ibin in range(ngrid1 - 1):
-            fh.write(f" {s1_grid[ibin]:.10g}   {fes1[ibin]:.10g}\n")
+            fh.write(f" {s1_grid[ibin]:.10g}   {fes1_aligned[ibin]:.10g}\n")
     print(" (Info) Free energy profile along bucket CV -> fes_along_bucket.dat")
 
     if not print_2d:
+        # Remove any stale free_energy_2D.dat from a previous (PRINT2D) run so it
+        # is not mistaken for output of this run.
+        stale2d = Path.cwd() / "free_energy_2D.dat"
+        if stale2d.exists():
+            stale2d.unlink()
+            print(" (Info) Removed stale free_energy_2D.dat (PRINT2D not requested).")
         print(" Exiting without computing 2D free energy surface....")
         return 0
 
@@ -709,11 +724,10 @@ def run_reweight(inp_path: Path, root: Path, verbose: bool) -> int:
         mask = ok_ibin & ok_jbin & ok_bucket & ok_time
 
         i_mtd = (i_md * w_cv[ib]) // w_hill[ib]
-#bug
-#        bad = mask & ~((i_mtd >= 1) & (i_mtd <= mtd_steps - 1))
-#        if np.any(bad):
-#            sys.exit("!!ERROR in i_mtd computation - something is wrong! check inputs "
-#                     f"(bucket {ib + 1})")
+        # Clamp to [1, mtd_steps], consistent with the 1D run_probability path:
+        #  * i_mtd == 0 (first w_hill/w_cv-1 frames) would otherwise index ct[-1];
+        #  * i_mtd > mtd_steps (frames after the last hill) would raise IndexError.
+        i_mtd = np.clip(i_mtd, 1, mtd_steps)
 
         if np.any(mask):
             sel = np.where(mask)[0]
@@ -728,13 +742,19 @@ def run_reweight(inp_path: Path, root: Path, verbose: bool) -> int:
     inv_norm[~np.isfinite(inv_norm)] = 0.0
 
     s2_grid = gridmin2 + np.arange(ngrid2) * dgrid2
+
+    # Build the full 2D surface first, then shift its global minimum to zero.
+    p_cond_2d = prob * inv_norm[:, None]                  # P(s2|s1) for every bin
+    fe_2d = -kt * np.log(np.maximum(p_cond_2d, MIN_PROB)) + fes1[:, None]
+    fmin2 = float(np.min(fe_2d))
+    fe_2d -= fmin2                                        # align minimum to zero
+    print(f" (Info) Lowest 2D free energy = {fmin2:.8f} kJ/mol (subtracted to set min=0)")
+
     with (Path.cwd() / "free_energy_2D.dat").open("w") as fh:
         for ibin in range(ngrid1):
             for jbin in range(ngrid2):
-                p_cond = prob[ibin, jbin] * inv_norm[ibin]
-                fe = -kt * np.log(max(p_cond, MIN_PROB)) + fes1[ibin]
                 fh.write(f"{s1_grid[ibin]:16.8E}{s2_grid[jbin]:16.8E}"
-                         f"{fe:16.8E}{p_cond:16.8E}\n")
+                         f"{fe_2d[ibin, jbin]:16.8E}{p_cond_2d[ibin, jbin]:16.8E}\n")
             # one blank line after each inner (jbin) block (gnuplot-friendly).
             fh.write("\n")
 
