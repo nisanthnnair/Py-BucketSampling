@@ -8,9 +8,12 @@ per-bucket reweighting pipeline.
 This will compute
 1. c(t) factor                       ->  ct.dat                   (serial, NumPy)
 2. V^bias(s,t) bias potential        ->  vbias.dat                (PARALLEL: MPI + threads)
-3. 1D probability along bucket CV + 
-4. gradient dF(s1)/ds1 along 
-   the bucket CV                     ->  Pu.dat, gradients.dat (serial, NumPy + SciPy)
+3. 1D P(s1) along the bucket CV.
+   For ncv>1 this is the T_phys
+   marginal of the reweighted joint
+   histogram (joint P and F are not
+   stored)                           ->  Pu.dat                   (serial, NumPy)
+4. spline gradient dF(s1)/ds1       ->  gradients.dat            (serial, SciPy)
 5. Compute F(s1,s2) by mean-force 
    based stitching                   ->  fes_along_bucket.dat, free_energy_2D.dat (serial)
 
@@ -35,6 +38,11 @@ issues when it spawns mpirun.
 Other convention used:
 ----------------------
 * Uses kJ/mol as the energy unit.
+* For ncv > 1, F(s1) = -kT_phys ln P(s1). P(s1) is the marginal, at the
+  physical temperature, of the joint distribution reweighted by
+  exp((V_bias - c(t)) / kT_cv), with kT_cv = kB*T_ext. The joint probability
+  and the n-dimensional free energy are not stored. Available RAM is checked
+  before the joint histogram is allocated. The optional 2D surface is unchanged.
 * t_max < 0  ->  "use all MD steps of that bucket" (= COLVAR line count).
 * vbias.dat is produced for ALL md_steps (the stitching needs one vbias value
   per COLVAR frame); the t_min/t_max window only restricts the probability.
@@ -73,6 +81,10 @@ SPLINE_K = 4            # fes spline order
 MIN_PROB = 1.0e-32      # probability floor inside the log
 GRID_ERR = 1.0e-4       # grid-consistency tolerance for checks within the program
 TWOPI = 2.0 * np.pi
+# Reused work space for the joint histogram. The n-dimensional P and F are
+# never allocated; only one weight histogram plus these dummy buffers exist.
+_HIST_FRAME_CHUNK = 200_000
+_HIST_WORK = 262_144
 
 SCRIPT_PATH = Path(__file__).resolve()   # used to re-exec self for the vbias worker
 
@@ -146,23 +158,19 @@ class InputReader:
         self._i = 0
 
     def _advance(self) -> str | None:
-        # Return the next record's content with any trailing '#...' comment
-        # stripped.  Blank lines AND comment-only lines are skipped entirely, so
-        # every read from the input transparently ignores text after '#'.
         while self._i < len(self._lines):
             raw = self._lines[self._i]
             self._i += 1
-            content = raw.split("#", 1)[0]
-            if content.strip() == "":
+            if raw.strip() == "":
                 continue
-            return content
+            return raw
         return None
 
     def tokens(self, label: str) -> list[str]:
         raw = self._advance()
         if raw is None:
             sys.exit(f"!!ERROR: unexpected end of input while reading {label}")
-        return raw.split()
+        return raw.split("#", 1)[0].split()
 
     def raw_line(self) -> str | None:
         return self._advance()
@@ -482,21 +490,319 @@ def vbias_worker(args) -> int:
 
 # =========================================================================== #
 #  Step 3: probability / free energy  ->  Pu.dat + gradients.dat   (serial)
+#  ncv == 1: F(s1) = -kT_cv ln P(s1) from the reweighted 1D histogram.
+#  ncv  > 1: same weights on the joint histogram, then marginalize every CV
+#            except the bucket CV at T_phys. Joint P and F are not stored.
+#            F(s1) = -kT_phys ln P(s1).
 # =========================================================================== #
-def run_probability(folder: Path, cfg: dict, bucket: dict,
-                    md_steps: int, mtd_steps: int) -> None:
-    """Reweighted 1D P(s) along the bucket CV + spline gradients.dat."""
-    kt = KB * cfg["t_ext"]
-    icvb = cfg["icv_bucket"]                       # 1-based COLVAR column (time=col0)
-    gmin_b, gmax_b, dgrid_b = bucket["grids"][icvb - 1]
-    nbin_b = nbins_from_grid(gmin_b, gmax_b, dgrid_b)
-    griddiff = (gmax_b - gmin_b) / float(nbin_b - 1)
+def _format_bytes(n: int) -> str:
+    """Short RAM size for error messages."""
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f} GiB"
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.1f} MiB"
+    return f"{n} B"
 
-    t_min = bucket["t_min"]
-    t_max = md_steps if bucket["t_max"] < 0 else bucket["t_max"]
-    if t_max > md_steps:
-        sys.exit(f"!!ERROR: t_max ({t_max}) > md_steps ({md_steps}) in {folder}")
 
+def _macos_available_memory() -> int | None:
+    """Reclaimable RAM on macOS: free + inactive + speculative pages.
+
+    Purgeable pages are already counted inside those sets, so they are not
+    added again. SC_AVPHYS_PAGES is not provided on Darwin. `vm_stat` is used
+    instead of the Mach API so a struct mismatch cannot abort the process.
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            ["vm_stat"], text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    page = None
+    stats: dict[str, int] = {}
+    for line in out.splitlines():
+        if "page size of" in line:
+            for tok in line.replace("(", " ").replace(")", " ").split():
+                if tok.isdigit():
+                    page = int(tok)
+                    break
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        try:
+            stats[key.strip()] = int(val.strip().rstrip("."))
+        except ValueError:
+            continue
+    if page is None:
+        try:
+            page = int(os.sysconf("SC_PAGE_SIZE"))
+        except (OSError, ValueError):
+            return None
+    pages = (stats.get("Pages free", 0) + stats.get("Pages inactive", 0)
+             + stats.get("Pages speculative", 0))
+    if page <= 0 or pages <= 0:
+        return None
+    return page * pages
+
+
+def _available_memory_bytes() -> int | None:
+    """Currently available RAM, or None when the OS will not say."""
+    try:
+        page = int(os.sysconf("SC_PAGE_SIZE"))
+        pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+        if page > 0 and pages > 0:
+            return page * pages
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    kb = int(line.split()[1])
+                    if kb > 0:
+                        return kb * 1024
+    except OSError:
+        pass
+    return _macos_available_memory()
+
+
+def _require_memory(nbytes: int, what: str) -> None:
+    """Refuse an allocation that does not fit in available RAM."""
+    avail = _available_memory_bytes()
+    if avail is None or nbytes <= avail:
+        return
+    sys.exit(
+        f"!!ERROR: {what} needs {_format_bytes(nbytes)} but only "
+        f"{_format_bytes(avail)} is available. Coarsen the non-bucket CV grids "
+        f"in bucketsampling.inp."
+    )
+
+
+def _load_column(path: Path, col: int, label: str) -> np.ndarray:
+    """One numeric column as a contiguous 1D float64 array."""
+    try:
+        data = np.loadtxt(path, comments="#", ndmin=1, usecols=col)
+    except OSError:
+        sys.exit(f"!!ERROR: file not found while reading {label}: {path}")
+    arr = np.asarray(data, dtype=np.float64).reshape(-1)
+    if arr.size == 0:
+        sys.exit(f"!!ERROR: no data found in {label} ({path})")
+    return arr
+
+
+def _grid_axes(bucket: dict, ncv: int, folder: Path):
+    """Per-CV (gmin, spacing, nbin), using the same spacing as the 1D histogram."""
+    axes = []
+    for icv in range(ncv):
+        gmin, gmax, dg = bucket["grids"][icv]
+        nbin = nbins_from_grid(gmin, gmax, dg)
+        if nbin < 2 or not (gmax > gmin):
+            sys.exit(
+                f"!!ERROR: CV {icv + 1} grid in {folder} must span at least 2 points "
+                f"(gmin={gmin}, gmax={gmax}, dgrid={dg})"
+            )
+        ds = (float(gmax) - float(gmin)) / float(nbin - 1)
+        axes.append((float(gmin), ds, int(nbin)))
+    return axes
+
+
+def _logsumexp_positive_pow(block: np.ndarray, alpha: float, work: int) -> float:
+    """ln(sum block^alpha) over block > 0, reduced in small dummy chunks.
+
+    `block` is one contiguous s1 slice. A non-positive bin contributes nothing
+    (it is empty, not a floored free energy). An empty slice returns -inf.
+    """
+    acc = -np.inf
+    n = int(block.size)
+    for start in range(0, n, work):
+        piece = block[start:start + work]          # view into the histogram
+        pos = piece[piece > 0.0]                   # dummy: occupied bins only
+        if pos.size == 0:
+            continue
+        powered = alpha * np.log(pos)              # dummy
+        acc = float(np.logaddexp(acc, np.logaddexp.reduce(powered)))
+    return acc
+
+
+def _marginal_density(hist: np.ndarray, nbin_b: int, alpha: float, ds1: float,
+                      label: str, work: int = _HIST_WORK) -> np.ndarray:
+    """Normalized P(s1) from a joint weight histogram.
+
+    `hist` is C-contiguous with the bucket CV as axis 0, so each s1 slice is
+    one contiguous block and is reduced in place. The joint probability and
+    the n-dimensional free energy are never formed.
+
+    On a uniform grid, Z(s1) = ∫ exp(-F/kT_phys) ds_rest is proportional to
+    sum_rest H^alpha, alpha = T_ext/T_phys. The bin volume and the weight
+    total do not depend on s1, so they cancel when Z is normalized:
+    P(s1) = Z(s1) / ∫ Z ds1.
+    """
+    if nbin_b < 1 or hist.size % nbin_b != 0:
+        sys.exit("!!ERROR: internal joint-histogram size mismatch")
+    n_trans = hist.size // nbin_b
+    if alpha == 1.0:
+        # Equal temperatures: the marginal is the plain sum of the weights.
+        mass = np.empty(nbin_b, dtype=np.float64)
+        for i in range(nbin_b):
+            sl = hist[i * n_trans:(i + 1) * n_trans]
+            mass[i] = float(np.sum(sl, dtype=np.float64))
+        total = float(mass.sum())
+        if total <= 0.0:
+            sys.exit(f"!!ERROR: no frames fell inside the joint CV grid ({label})")
+        mass /= total * ds1
+        return mass
+
+    ln_s = np.empty(nbin_b, dtype=np.float64)
+    for i in range(nbin_b):
+        sl = hist[i * n_trans:(i + 1) * n_trans]
+        ln_s[i] = _logsumexp_positive_pow(sl, alpha, work)
+    finite = np.isfinite(ln_s)
+    if not bool(np.any(finite)):
+        sys.exit(f"!!ERROR: no frames fell inside the joint CV grid ({label})")
+    ln_z = float(np.logaddexp.reduce(ln_s[finite]))
+    prob = np.zeros(nbin_b, dtype=np.float64)
+    prob[finite] = np.exp(ln_s[finite] - ln_z - np.log(ds1))
+    if not bool(np.isfinite(prob).all()):
+        sys.exit(f"!!ERROR: non-finite probability while marginalizing ({label})")
+    return prob
+
+
+def _deposit_chunk(hist: np.ndarray, cvs: np.ndarray, weights: np.ndarray,
+                   axes, bucket_axis: int, hist_shape, bin_buf: np.ndarray,
+                   x_buf: np.ndarray) -> None:
+    """Add one frame chunk into the flat joint histogram. Uses dummy buffers."""
+    m = int(cvs.shape[0])
+    bins = bin_buf[:m]
+    x = x_buf[:m]
+    valid = np.ones(m, dtype=bool)
+    for d, (gmin, ds, nbin) in enumerate(axes):
+        np.subtract(cvs[:, d], gmin, out=x)
+        x /= ds
+        np.rint(x, out=x)
+        np.copyto(bins[:, d], x, casting="unsafe")  # rint values are integral
+        valid &= (bins[:, d] >= 0) & (bins[:, d] < nbin)
+    sel = np.flatnonzero(valid)
+    if sel.size == 0:
+        return
+    cols = [bins[sel, bucket_axis]]
+    for d in range(len(axes)):
+        if d != bucket_axis:
+            cols.append(bins[sel, d])
+    flat = np.ravel_multi_index(tuple(cols), hist_shape)
+    np.add.at(hist, flat, weights[sel])
+
+
+def _fill_joint_histogram(folder: Path, axes, bucket_axis: int,
+                          t_min: int, t_max: int, mtd_steps: int,
+                          w_cv: int, w_hill: int, kt_cv: float,
+                          frame_chunk: int = _HIST_FRAME_CHUNK) -> np.ndarray:
+    """Reweighted joint weight histogram, bucket CV stored as axis 0.
+
+    COLVAR is streamed into dummy frame buffers so the trajectory is not held
+    next to the histogram. vbias and c(t) are released before the caller
+    marginalizes.
+    """
+    ncv = len(axes)
+    nbin_b = axes[bucket_axis][2]
+    trans_bins = [axes[d][2] for d in range(ncv) if d != bucket_axis]
+    n_trans = 1
+    for nbin in trans_bins:
+        n_trans *= int(nbin)
+    n_total = int(nbin_b) * int(n_trans)
+    # Keep the CV dummy buffer near 16 MiB when ncv is large.
+    frame_chunk = max(1, min(int(frame_chunk), max(1, (16 * 1024 * 1024) // (8 * ncv))))
+    nbytes = n_total * int(np.dtype(np.float64).itemsize)
+    scratch_bytes = (
+        frame_chunk * ncv * 8 * 2                  # CV values and integer bins
+        + frame_chunk * 8 * 4                      # frame index, i_mtd, weight, rint
+        + _HIST_WORK * 8 * 3                       # log-sum-exp dummies
+    )
+    bin_txt = "x".join(str(ax[2]) for ax in axes)
+    what = f"joint histogram in {folder} ({bin_txt} bins)"
+    vbias = _load_column(folder / "vbias.dat", 1, "vbias.dat")
+    ct = _load_column(folder / "ct.dat", 1, "ct.dat")
+    if vbias.shape[0] < t_max:
+        sys.exit(f"!!ERROR: vbias.dat has {vbias.shape[0]} rows, need {t_max} in {folder}")
+    if mtd_steps < 1 or ct.shape[0] < mtd_steps:
+        sys.exit(f"!!ERROR: ct.dat has {ct.shape[0]} rows, need {mtd_steps} in {folder}")
+    # vbias and c(t) are already resident, so this is the RAM left for hist.
+    _require_memory(nbytes + scratch_bytes, what)
+
+    try:
+        hist = np.zeros(n_total, dtype=np.float64)
+        cv_buf = np.empty((frame_chunk, ncv), dtype=np.float64)
+        frame_buf = np.empty(frame_chunk, dtype=np.int64)
+        bin_buf = np.empty((frame_chunk, ncv), dtype=np.int64)
+        imd_buf = np.empty(frame_chunk, dtype=np.int64)
+        w_buf = np.empty(frame_chunk, dtype=np.float64)
+        x_buf = np.empty(frame_chunk, dtype=np.float64)
+    except (MemoryError, OverflowError):
+        sys.exit(
+            f"!!ERROR: failed to allocate {_format_bytes(nbytes)} for the {what}. "
+            f"Coarsen the non-bucket CV grids in bucketsampling.inp."
+        )
+    print(f"    joint histogram: {bin_txt} bins, {_format_bytes(nbytes)}")
+
+    hist_shape = (nbin_b, *trans_bins)
+    filled = 0
+    i_md = 0
+    colvar_path = folder / "COLVAR"
+
+    def _flush() -> None:
+        nonlocal filled
+        if filled == 0:
+            return
+        fr = frame_buf[:filled]
+        imd = imd_buf[:filled]
+        ww = w_buf[:filled]
+        np.multiply(fr, w_cv, out=imd)
+        imd //= w_hill
+        np.clip(imd, 1, mtd_steps, out=imd)
+        np.subtract(vbias[fr - 1], ct[imd - 1], out=ww)
+        ww /= kt_cv
+        np.exp(ww, out=ww)
+        _deposit_chunk(hist, cv_buf[:filled], ww, axes, bucket_axis, hist_shape,
+                       bin_buf, x_buf)
+        filled = 0
+
+    with colvar_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for lineno, line in enumerate(fh, start=1):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            i_md += 1
+            if i_md < t_min:
+                continue
+            if i_md > t_max:
+                break
+            fields = s.split()
+            if len(fields) < ncv + 1:
+                sys.exit(
+                    f"!!ERROR reading COLVAR ({colvar_path}) line {lineno}: "
+                    f"expected at least {ncv + 1} columns, got {len(fields)}"
+                )
+            try:
+                for d in range(ncv):
+                    cv_buf[filled, d] = _to_float(fields[d + 1])
+            except ValueError:
+                sys.exit(
+                    f"!!ERROR reading COLVAR ({colvar_path}) line {lineno}: "
+                    f"cannot parse as numbers: {s!r}"
+                )
+            frame_buf[filled] = i_md
+            filled += 1
+            if filled == frame_chunk:
+                _flush()
+    _flush()
+    del vbias, ct
+    return hist
+
+
+def _histogram_1d(folder: Path, bucket: dict, md_steps: int, mtd_steps: int,
+                  kt: float, icvb: int, gmin_b: float, griddiff: float,
+                  nbin_b: int, t_min: int, t_max: int) -> np.ndarray:
+    """One-CV reweighted histogram. Same binning and weights as before."""
     colvar = np.loadtxt(folder / "COLVAR", comments="#", ndmin=2)[:md_steps]
     cv1 = colvar[:, icvb]
     vbias = np.loadtxt(folder / "vbias.dat", ndmin=2)[:, 1]
@@ -515,9 +821,64 @@ def run_probability(folder: Path, cfg: dict, bucket: dict,
     np.add.at(prob, index1[valid] - 1, weight[valid])
     den = float(weight[valid].sum())
     prob *= 1.0 / (den * griddiff)
+    return prob
+
+
+def run_probability(folder: Path, cfg: dict, bucket: dict,
+                    md_steps: int, mtd_steps: int) -> None:
+    """Reweighted 1D P(s1) along the bucket CV, then spline gradients.dat.
+
+    One CV: F = -kT_cv ln P from the reweighted histogram.
+    Several CVs: marginalize the reweighted joint histogram at T_phys and set
+    F(s1) = -kT_phys ln P(s1). The joint arrays are not written.
+    """
+    kt_cv = KB * cfg["t_ext"]
+    if not (np.isfinite(kt_cv) and kt_cv > 0.0):
+        sys.exit("!!ERROR: T_ext must be positive")
+
+    ncv = int(cfg["ncv"])
+    icvb = int(cfg["icv_bucket"])                  # 1-based COLVAR column (time=col0)
+    if not (1 <= icvb <= ncv):
+        sys.exit("!!ERROR: icv_bucket out of range 1..ncv")
+    bucket_axis = icvb - 1
+
+    gmin_b, gmax_b, dgrid_b = bucket["grids"][bucket_axis]
+    nbin_b = nbins_from_grid(gmin_b, gmax_b, dgrid_b)
+    if nbin_b < 2:
+        sys.exit(f"!!ERROR: bucket CV grid must contain at least 2 points in {folder}")
+    griddiff = (gmax_b - gmin_b) / float(nbin_b - 1)
+
+    t_min = int(bucket["t_min"])
+    t_max = md_steps if int(bucket["t_max"]) < 0 else int(bucket["t_max"])
+    if t_max > md_steps:
+        sys.exit(f"!!ERROR: t_max ({t_max}) > md_steps ({md_steps}) in {folder}")
+
+    if ncv == 1:
+        prob = _histogram_1d(folder, bucket, md_steps, mtd_steps, kt_cv, icvb,
+                             gmin_b, griddiff, nbin_b, t_min, t_max)
+        fes = -kt_cv * np.log(np.maximum(MIN_PROB, prob))
+        how = "1D reweighted histogram"
+    else:
+        kt_phys = KB * cfg["t_phys"]
+        if not (np.isfinite(kt_phys) and kt_phys > 0.0):
+            sys.exit("!!ERROR: T_phys must be positive")
+        if t_min > t_max:
+            sys.exit(f"!!ERROR: t_min ({t_min}) > t_max ({t_max}) in {folder}")
+        alpha = float(cfg["t_ext"]) / float(cfg["t_phys"])
+        axes = _grid_axes(bucket, ncv, folder)
+        # Bin spacing and the s1 grid must be the same numbers.
+        gmin_b, griddiff, nbin_b = axes[bucket_axis]
+        hist = _fill_joint_histogram(
+            folder, axes, bucket_axis, t_min, t_max, mtd_steps,
+            int(bucket["w_cv"]), int(bucket["w_hill"]), float(kt_cv))
+        try:
+            prob = _marginal_density(hist, nbin_b, alpha, griddiff, str(folder))
+        finally:
+            del hist
+        fes = -kt_phys * np.log(np.maximum(MIN_PROB, prob))
+        how = f"{ncv}-CV marginal at T_phys={cfg['t_phys']}"
 
     s1 = gmin_b + np.arange(nbin_b) * griddiff
-    fes = -kt * np.log(np.maximum(MIN_PROB, prob))
 
     with (folder / "Pu.dat").open("w") as fh:
         for si, pi, fi in zip(s1, prob, fes):
@@ -532,7 +893,7 @@ def run_probability(folder: Path, cfg: dict, bucket: dict,
         for xi in x_inner:
             fh.write("%.6f %.6f %.6f \n" % (xi, float(spl(xi)), float(der(xi))))
 
-    print(f"    Pu.dat + gradients.dat written  (window {t_min}..{t_max}, "
+    print(f"    Pu.dat + gradients.dat written  ({how}, window {t_min}..{t_max}, "
           f"{nbin_b - 1} inner grid points)")
 
 
@@ -663,27 +1024,16 @@ def run_reweight(inp_path: Path, root: Path, verbose: bool) -> int:
 
     s1_grid = gridmin1 + np.arange(ngrid1) * dgrid1
 
-    # Align the 1D free-energy minimum to zero (over the printed grid points).
-    fmin1 = float(np.min(fes1[:ngrid1 - 1])) if ngrid1 > 1 else 0.0
-    fes1_aligned = fes1 - fmin1
-    print(f" (Info) Lowest 1D free energy = {fmin1:.8f} kJ/mol (subtracted to set min=0)")
-
     print(" (Info) Grid points along the bucket CV (trapezoidal mean-force integration):")
     for ibin in range(ngrid1 - 1):
-        print(f"   bin {ibin + 1:6d}   s = {s1_grid[ibin]:16.8f}   F = {fes1_aligned[ibin]:16.8f}")
+        print(f"   bin {ibin + 1:6d}   s = {s1_grid[ibin]:16.8f}   F = {fes1[ibin]:16.8f}")
 
     with (Path.cwd() / "fes_along_bucket.dat").open("w") as fh:
         for ibin in range(ngrid1 - 1):
-            fh.write(f" {s1_grid[ibin]:.10g}   {fes1_aligned[ibin]:.10g}\n")
+            fh.write(f" {s1_grid[ibin]:.10g}   {fes1[ibin]:.10g}\n")
     print(" (Info) Free energy profile along bucket CV -> fes_along_bucket.dat")
 
     if not print_2d:
-        # Remove any stale free_energy_2D.dat from a previous (PRINT2D) run so it
-        # is not mistaken for output of this run.
-        stale2d = Path.cwd() / "free_energy_2D.dat"
-        if stale2d.exists():
-            stale2d.unlink()
-            print(" (Info) Removed stale free_energy_2D.dat (PRINT2D not requested).")
         print(" Exiting without computing 2D free energy surface....")
         return 0
 
@@ -724,10 +1074,11 @@ def run_reweight(inp_path: Path, root: Path, verbose: bool) -> int:
         mask = ok_ibin & ok_jbin & ok_bucket & ok_time
 
         i_mtd = (i_md * w_cv[ib]) // w_hill[ib]
-        # Clamp to [1, mtd_steps], consistent with the 1D run_probability path:
-        #  * i_mtd == 0 (first w_hill/w_cv-1 frames) would otherwise index ct[-1];
-        #  * i_mtd > mtd_steps (frames after the last hill) would raise IndexError.
-        i_mtd = np.clip(i_mtd, 1, mtd_steps)
+#bug
+#        bad = mask & ~((i_mtd >= 1) & (i_mtd <= mtd_steps - 1))
+#        if np.any(bad):
+#            sys.exit("!!ERROR in i_mtd computation - something is wrong! check inputs "
+#                     f"(bucket {ib + 1})")
 
         if np.any(mask):
             sel = np.where(mask)[0]
@@ -742,19 +1093,13 @@ def run_reweight(inp_path: Path, root: Path, verbose: bool) -> int:
     inv_norm[~np.isfinite(inv_norm)] = 0.0
 
     s2_grid = gridmin2 + np.arange(ngrid2) * dgrid2
-
-    # Build the full 2D surface first, then shift its global minimum to zero.
-    p_cond_2d = prob * inv_norm[:, None]                  # P(s2|s1) for every bin
-    fe_2d = -kt * np.log(np.maximum(p_cond_2d, MIN_PROB)) + fes1[:, None]
-    fmin2 = float(np.min(fe_2d))
-    fe_2d -= fmin2                                        # align minimum to zero
-    print(f" (Info) Lowest 2D free energy = {fmin2:.8f} kJ/mol (subtracted to set min=0)")
-
     with (Path.cwd() / "free_energy_2D.dat").open("w") as fh:
         for ibin in range(ngrid1):
             for jbin in range(ngrid2):
+                p_cond = prob[ibin, jbin] * inv_norm[ibin]
+                fe = -kt * np.log(max(p_cond, MIN_PROB)) + fes1[ibin]
                 fh.write(f"{s1_grid[ibin]:16.8E}{s2_grid[jbin]:16.8E}"
-                         f"{fe_2d[ibin, jbin]:16.8E}{p_cond_2d[ibin, jbin]:16.8E}\n")
+                         f"{fe:16.8E}{p_cond:16.8E}\n")
             # one blank line after each inner (jbin) block (gnuplot-friendly).
             fh.write("\n")
 
