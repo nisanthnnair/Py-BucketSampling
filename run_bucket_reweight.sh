@@ -3,14 +3,16 @@
 #
 # bucket_reweight.py is now SELF-CONTAINED (the ct/vbias/probability/stitching
 # logic is all inlined -- no helper .py files are imported).  The driver itself is
-# SERIAL (one bucket folder at a time); it only parallelises the vbias step, which
-# it runs by re-launching ITSELF under mpirun in a hidden worker mode:
+# SERIAL (one bucket folder at a time); it parallelises the vbias step and the
+# n-D histogram (version 2.0) by re-launching ITSELF under mpirun in hidden
+# worker modes:
 #     mpirun -np NRANKS python bucket_reweight.py <inp> --vbias-worker ...
+#     mpirun -np NRANKS python bucket_reweight.py x --hist-worker --spec ...
 # Therefore this script does NOT launch python under mpirun -- it just sets the
 # thread/MPI environment and runs the driver once.
 #
 # Usage: ./run_bucket_reweight.sh [NRANKS] [THREADS] [BACKEND] [INPUT] [ROOT] [FORCE]
-#   NRANKS   : MPI ranks for the vbias step          (default 2)
+#   NRANKS   : MPI ranks for vbias and the histogram (default 2)
 #   THREADS  : OpenMP threads per rank for vbias      (default 1)
 #   BACKEND  : numpy | numba                          (default numpy)
 #   INPUT    : control file                           (default bucketsampling.inp)

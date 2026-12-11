@@ -35,5 +35,10 @@ W6
   -3.10    3.10    0.1  #grid definition along other CVs
    1       -1          #t_min, and t_max (if t_max <0, then it t_max is set same as that of the COLVAR file)
    10      500         #w_cv and w_hill (frequency at which COLVAR files are written & frequency of metabiases update)
-PRINT2D  
-  2 -3.10    3.10   0.1  #grid definition along CV other than the bucket CV
+# ---- optional keywords (any order) ----
+#FIT GAUSS              #Gaussian fit of F_h(s1) (default: FIT SPLINE); FIT GAUSS K r sets K and r
+#STITCH AVERAGE         #profile for the n-D/T_phys/2D outputs: NOAVG, AVERAGE, EXACT, HYBRID
+#BLOCKS 10              #time blocks for the jackknife errors
+#MEMLIMIT 4             #memory budget (GB) for the n-D histograms; above it: disk mode
+PRINT2D
+  2                     #2D surfaces of the bucket CV with these CVs (list)

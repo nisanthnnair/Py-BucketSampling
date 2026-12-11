@@ -1,149 +1,216 @@
 #!/usr/bin/env python3
 """
-Self-contained driver for bucket-sampling reweighting and free energy surface computation.
+Py-BucketSampling, Version 2.0 -- bucket-sampling reweighting and free-energy
+surfaces from WT-MetaD bucket (window) runs.
 
 This program reads ONE control file (`bucketsampling.inp`) and runs the whole
-per-bucket reweighting pipeline.  
+pipeline:
 
-This will compute
-1. c(t) factor                       ->  ct.dat                   (serial, NumPy)
-2. V^bias(s,t) bias potential        ->  vbias.dat                (PARALLEL: MPI + threads)
-3. 1D P(s1) along the bucket CV.
-   For ncv>1 this is the T_phys
-   marginal of the reweighted joint
-   histogram (joint P and F are not
-   stored)                           ->  Pu.dat                   (serial, NumPy)
-4. spline gradient dF(s1)/ds1       ->  gradients.dat            (serial, SciPy)
-5. Compute F(s1,s2) by mean-force 
-   based stitching                   ->  fes_along_bucket.dat, free_energy_2D.dat (serial)
+1. c(t) factor                        ->  <bucket>/ct.dat     (serial, NumPy)
+2. V^bias(s,t) bias potential         ->  <bucket>/vbias.dat  (MPI + threads)
+3. n-D histogram of all CVs per bucket, with the reweighting weight
+   w(t) = exp((V^bias(t) - c(t)) / kT_ext) of every frame, kept per time block
+   (parallel over COLVAR byte ranges; memory or disk mode)
+4. P_h(s1) = integral of P_h(s1,...,sn) over s2..sn, and
+   F_h(s1) = -kT_ext ln P_h(s1), with block-jackknife errors
+                                      ->  <bucket>/Pu.dat
+5. Fit of F_h(s1): FIT SPLINE (default; interpolating quartic spline) or
+   FIT GAUSS [K [r]] (weighted least squares with Gaussian basis functions);
+   mean force dF/ds1 from the fit, refitted for every jackknife sample
+                                      ->  <bucket>/gradients.dat
+6. Stitching of the buckets into F1d(s1) at T_ext, with jackknife errors.
+   Always two trapezoid profiles, side by side:
+     F_noavg : at a node shared by two buckets the mean force of the bucket
+               whose window starts there is used (the original program)
+     F_avg   : the inverse-variance average of the two buckets' mean forces
+   FIT GAUSS adds F_exact (exact integral of the fits) and F_hybrid
+                                      ->  fes_along_bucket.dat
+7. ncv > 1: n-D free energy F(s1,...,sn) = F1d(s1) - kT_ext ln p(s_r|s1),
+   its projection at T_phys, and 2D surfaces (PRINT2D)
+                                      ->  free_energy_nD.bin,
+                                          fes_along_bucket_phys.dat,
+                                          free_energy_2D_cv<c>.dat,
+                                          free_energy_2D_phys_cv<c>.dat
 
-The per-bucket calculations run *inside each bucket folder* (the folder names in
-bucketsampling.inp).  Buckets are processed one at a time (serial driver); only
-the computationally expensive vbias step is parallelised.
-
-Implementation Note: How the parallel vbias works 
--------------------------------------------------
-A plain serial Python process cannot turn *itself* into N MPI ranks.  To keep
-true MPI inside one file, the driver re-launches THIS file under mpirun in a
-hidden worker mode, once per bucket:
-
-    mpirun -np N python bucket_reweight.py <inp> --vbias-worker --bucket-index i ...
-
-Each of the N ranks imports mpi4py, computes its share of the MD steps for that
-one bucket, and rank 0 writes vbias.dat.  When mpi4py / mpirun are unavailable
-(or --nranks 1), vbias is computed in-process instead (NumPy, optionally numba
-threads).  The driver process never imports mpi4py, which avoids nested-MPI
-issues when it spawns mpirun.
-
-Other convention used:
-----------------------
-* Uses kJ/mol as the energy unit.
-* For ncv > 1, F(s1) = -kT_phys ln P(s1). P(s1) is the marginal, at the
-  physical temperature, of the joint distribution reweighted by
-  exp((V_bias - c(t)) / kT_cv), with kT_cv = kB*T_ext. The joint probability
-  and the n-dimensional free energy are not stored. Available RAM is checked
-  before the joint histogram is allocated. The optional 2D surface is unchanged.
-* t_max < 0  ->  "use all MD steps of that bucket" (= COLVAR line count).
-* vbias.dat is produced for ALL md_steps (the stitching needs one vbias value
-  per COLVAR frame); the t_min/t_max window only restricts the probability.
-* gradients.dat holds the bucket's INNER grid (ngrids-1 points,
-  gmin .. gmax-dgrid) with the spline derivative dF/ds in column 3.
-* Spline interpolation uses 4-th order. Thus, at least 3 grid points needed
-  along the bucket coordinate.
+Conventions
+-----------
+* kJ/mol; kB = 8.314472e-3 kJ/mol/K.  T_ext is the temperature of the sampled
+  CVs (the auxiliary variables for TAMD/TASS); T_phys only enters the T_phys
+  projections.
+* Grid nodes along a CV are gmin + j*d, d = (gmax - gmin)/(nbin - 1),
+  nbin = round((gmax - gmin)/dgrid) + 1.  A frame goes to its nearest node.
+  No padding nodes: the bucket-CV grid of a bucket is exactly its window.
+* Periodic CVs (iwrap = 1) are wrapped into [gmin - d/2, gmin - d/2 + 2*pi)
+  before binning.  A grid spanning 2*pi has nbin - 1 unique nodes.
+* The buckets must tile the bucket CV (gmax of bucket i = gmin of bucket i+1);
+  the grids of the other CVs must be the same in all buckets.
+* t_max < 0  ->  all COLVAR frames.
 
 Usage:
     python bucket_reweight.py [bucketsampling.inp] [--root DIR]
                               [--nranks N] [--threads T] [--backend numpy|numba]
                               [--force] [--no-reweight] [-v]
 
-Each bucket folder must already contain COLVAR and HILLS.  Existing ct.dat /
-vbias.dat are REUSED unless --force is given.
+Each bucket folder must contain COLVAR and HILLS.  Existing ct.dat / vbias.dat
+are REUSED unless --force is given.
 
-(Nisanth N. Nair/nnair@iitk.ac.in; Jun 12, 2026)
+(Nisanth N. Nair/nnair@iitk.ac.in; Version 1: Jun 12, 2026; Version 2.0: Dec 2026)
 """
 
 from __future__ import annotations
 
 import argparse
 import importlib.util
+import math
 import os
+import pickle
 import shutil
+import struct
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
-from scipy.interpolate import UnivariateSpline
+from scipy.interpolate import CubicSpline, UnivariateSpline
 
+VERSION = "2.0"
 KB = 8.314472e-3        # kJ/(mol*K)
-SPLINE_K = 4            # fes spline order
+SPLINE_K = 4            # fes spline order (FIT SPLINE)
 MIN_PROB = 1.0e-32      # probability floor inside the log
 GRID_ERR = 1.0e-4       # grid-consistency tolerance for checks within the program
 TWOPI = 2.0 * np.pi
-# Reused work space for the joint histogram. The n-dimensional P and F are
-# never allocated; only one weight histogram plus these dummy buffers exist.
-_HIST_FRAME_CHUNK = 200_000
-_HIST_WORK = 262_144
+RIDGE = 1.0e-10         # relative ridge of the Gaussian fit (FIT GAUSS)
+LNONE = -1.0e300        # "log of zero"
+CHUNK_BYTES = 16 * 1024 * 1024   # COLVAR text read per step by a histogram worker
 
-SCRIPT_PATH = Path(__file__).resolve()   # used to re-exec self for the vbias worker
+SCRIPT_PATH = Path(__file__).resolve()   # used to re-exec self for the MPI workers
 
 
 # =========================================================================== #
 #  Generic helpers
 # =========================================================================== #
 def _to_float(token: str) -> float:
-    """Parse a Fortran-style real such as '-3.2d0' or '1.0E-3'."""
-    return float(token.replace("d", "e").replace("D", "e"))
+    """Parse a Fortran-style real ('-3.2d0', '1.0E-3'); also pi, -pi, +pi."""
+    t = token.strip().lower()
+    if t in ("pi", "+pi"):
+        return float(np.pi)
+    if t == "-pi":
+        return -float(np.pi)
+    return float(t.replace("d", "e"))
 
 
-def _nint(x):
-    """Fortran NINT: round half away from zero (numpy rounds half to even)."""
-    return np.sign(x) * np.floor(np.abs(x) + 0.5)
+def _is_int(token: str) -> bool:
+    try:
+        int(token)
+        return True
+    except ValueError:
+        return False
+
+
+def die(msg: str) -> None:
+    sys.exit(f"!!ERROR: {msg}")
+
+
+def spans_two_pi(gmin: float, gmax: float, dgrid: float) -> bool:
+    """True if [gmin, gmax] is one full 2*pi period (to within half a bin)."""
+    return abs(gmax - gmin - TWOPI) <= max(0.5 * abs(dgrid), 1.0e-3)
+
+
+def _simple_block(buf: bytes) -> bool:
+    """A block of COLVAR text without comments, blank lines or CR characters."""
+    return (b"#" not in buf and b"\n\n" not in buf and b"\r" not in buf
+            and not buf.startswith(b"\n"))
+
+
+def _count_data_lines(buf: bytes) -> int:
+    """Data lines in a block: not blank and not starting with '#'."""
+    if not buf:
+        return 0
+    if _simple_block(buf):
+        return buf.count(b"\n") + (0 if buf.endswith(b"\n") else 1)
+    return sum(1 for ln in buf.split(b"\n")
+               if ln.strip() and not ln.lstrip().startswith(b"#"))
+
+
+def _iter_blocks(path, start: int, end: int, chunk: int = CHUNK_BYTES):
+    """Yield the bytes [start, end) of a file in blocks of whole lines.
+
+    `start` and `end` must be line starts (or 0 / EOF).
+    """
+    with open(path, "rb") as f:
+        f.seek(start)
+        pos = start
+        tail = b""
+        while pos < end:
+            buf = f.read(min(chunk, end - pos))
+            if not buf:
+                break
+            pos += len(buf)
+            buf = tail + buf
+            if pos < end:
+                k = buf.rfind(b"\n")
+                if k < 0:
+                    tail = buf
+                    continue
+                tail = buf[k + 1:]
+                buf = buf[:k + 1]
+            else:
+                tail = b""
+            yield buf
+        if tail:
+            yield tail
 
 
 def count_lines(path: Path) -> int:
     """Count data lines, skipping blank lines and '#' comments/headers."""
-    n = 0
-    with Path(path).open("r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            n += 1
-    return n
+    size = os.path.getsize(path)
+    return sum(_count_data_lines(b) for b in _iter_blocks(path, 0, size))
 
 
-def load_table(path: Path, label: str, min_cols: int) -> np.ndarray:
-    """Load a whitespace-separated numeric file, skipping '#'/blank lines."""
+def _parse_block(buf: bytes, ncol_need: int, label: str) -> np.ndarray:
+    """Data lines of a text block -> array (nlines, ncol_need) of the first columns."""
+    if not buf:
+        return np.empty((0, ncol_need))
+    if _simple_block(buf):
+        nl = buf.count(b"\n") + (0 if buf.endswith(b"\n") else 1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            arr = np.fromstring(buf, dtype=np.float64, sep=" ")
+        if nl > 0 and arr.size % nl == 0 and arr.size // nl >= ncol_need:
+            return arr.reshape(nl, arr.size // nl)[:, :ncol_need]
+        lines = buf.split(b"\n")
+        if buf.endswith(b"\n"):
+            lines = lines[:-1]
+    else:
+        lines = [ln for ln in buf.split(b"\n")
+                 if ln.strip() and not ln.lstrip().startswith(b"#")]
+    out = np.empty((len(lines), ncol_need))
+    for i, ln in enumerate(lines):
+        fields = ln.split()
+        if len(fields) < ncol_need:
+            die(f"{label}: a data line has {len(fields)} columns, expected at least "
+                f"{ncol_need}: {ln[:80]!r}")
+        try:
+            out[i] = [_to_float(x.decode()) for x in fields[:ncol_need]]
+        except ValueError:
+            die(f"{label}: cannot parse as numbers: {ln[:80]!r}")
+    return out
+
+
+def load_column_fast(path: Path, col: int, label: str) -> np.ndarray:
+    """One column (0-based) of a whitespace-separated numeric file."""
     path = Path(path)
     if not path.is_file():
-        sys.exit(f"!!ERROR: file not found while reading {label}: {path}")
-    rows: list[list[float]] = []
-    with path.open("r", encoding="utf-8", errors="replace") as f:
-        for lineno, line in enumerate(f, start=1):
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            fields = s.split()
-            if len(fields) < min_cols:
-                sys.exit(
-                    f"!!ERROR reading {label} ({path}) line {lineno}: "
-                    f"expected at least {min_cols} columns, got {len(fields)}: {s!r}"
-                )
-            try:
-                rows.append([_to_float(x) for x in fields])
-            except ValueError:
-                sys.exit(
-                    f"!!ERROR reading {label} ({path}) line {lineno}: "
-                    f"cannot parse as numbers: {s!r}"
-                )
-    if not rows:
-        sys.exit(f"!!ERROR: no data found in {label} ({path})")
-    width = max(len(r) for r in rows)
-    if any(len(r) != width for r in rows):
-        rows = [r + [np.nan] * (width - len(r)) for r in rows]
-    return np.asarray(rows, dtype=np.float64)
+        die(f"file not found while reading {label}: {path}")
+    size = os.path.getsize(path)
+    parts = [_parse_block(b, col + 1, label)[:, col]
+             for b in _iter_blocks(path, 0, size)]
+    arr = np.concatenate(parts) if parts else np.empty(0)
+    if arr.size == 0:
+        die(f"no data found in {label} ({path})")
+    return np.ascontiguousarray(arr, dtype=np.float64)
 
 
 class InputReader:
@@ -161,7 +228,7 @@ class InputReader:
         while self._i < len(self._lines):
             raw = self._lines[self._i]
             self._i += 1
-            if raw.strip() == "":
+            if raw.split("#", 1)[0].strip() == "":
                 continue
             return raw
         return None
@@ -169,7 +236,7 @@ class InputReader:
     def tokens(self, label: str) -> list[str]:
         raw = self._advance()
         if raw is None:
-            sys.exit(f"!!ERROR: unexpected end of input while reading {label}")
+            die(f"unexpected end of input while reading {label}")
         return raw.split("#", 1)[0].split()
 
     def raw_line(self) -> str | None:
@@ -181,14 +248,19 @@ class InputReader:
     def ints(self, n: int, label: str) -> list[int]:
         tok = self.tokens(label)
         if len(tok) < n:
-            sys.exit(f"!!ERROR: expected {n} integers for {label}, got {tok}")
+            die(f"expected {n} integers for {label}, got {tok}")
         return [int(t) for t in tok[:n]]
 
     def floats(self, n: int, label: str) -> list[float]:
         tok = self.tokens(label)
         if len(tok) < n:
-            sys.exit(f"!!ERROR: expected {n} reals for {label}, got {tok}")
+            die(f"expected {n} reals for {label}, got {tok}")
         return [_to_float(t) for t in tok[:n]]
+
+
+STITCH_NAMES = {"NOAVG": "NOAVG", "NO_AVERAGE": "NOAVG", "NOAVERAGE": "NOAVG",
+                "AVG": "AVG", "AVERAGE": "AVG", "TRAPEZOID": "AVG",
+                "EXACT": "EXACT", "HYBRID": "HYBRID"}
 
 
 def parse_bucketsampling(text: str) -> dict:
@@ -201,6 +273,10 @@ def parse_bucketsampling(text: str) -> dict:
     icv_bucket = rdr.one_int("icv_bucket")
     t_phys, t_ext = rdr.floats(2, "T_phys T_ext")
     bias_fact = rdr.floats(1, "bias factor")[0]
+    if nbucket < 1 or ncv < 1:
+        die("nbucket and ncv must be >= 1")
+    if not (1 <= icv_bucket <= ncv):
+        die("icv_bucket out of range 1..ncv")
 
     buckets = []
     for ib in range(nbucket):
@@ -214,13 +290,74 @@ def parse_bucketsampling(text: str) -> dict:
         buckets.append(dict(folder=folder, grids=grids, t_min=t_min, t_max=t_max,
                             w_cv=w_cv, w_hill=w_hill))
 
+    # ---- optional keywords, any order, after the buckets ------------------- #
+    opt = dict(fit="SPLINE", fit_k=0, fit_r=1.2, stitch=None, blocks=10,
+               ndblocks=10, memlimit=0.0, scratch=None, print2d=[], print2d_note=None)
+    while True:
+        raw = rdr.raw_line()
+        if raw is None:
+            break
+        tok = raw.split("#", 1)[0].split()
+        kw = tok[0].upper()
+        if kw == "PRINT2D":
+            t2 = rdr.tokens("PRINT2D line (list of CVs, or icv2 gmin gmax dgrid)")
+            if len(t2) == 4 and not all(_is_int(x) for x in t2[1:]):
+                opt["print2d"] = [int(t2[0])]
+                opt["print2d_note"] = (f"PRINT2D {t2[0]} {t2[1]} {t2[2]} {t2[3]}: the grid "
+                                       f"on this line is not used; the 2D surface uses the "
+                                       f"bucket grid of CV {t2[0]}")
+            else:
+                if not all(_is_int(x) for x in t2):
+                    die(f"PRINT2D: expected a list of CV numbers, got {t2}")
+                opt["print2d"] = [int(x) for x in t2]
+            for c in opt["print2d"]:
+                if not (1 <= c <= ncv):
+                    die(f"PRINT2D: CV {c} out of range 1..ncv")
+                if c == icv_bucket:
+                    die("PRINT2D: the 2nd CV cannot be the bucket CV")
+            if len(set(opt["print2d"])) != len(opt["print2d"]):
+                die("PRINT2D: a CV is listed twice")
+        elif kw == "FIT":
+            if len(tok) < 2 or tok[1].upper() not in ("GAUSS", "SPLINE"):
+                die("FIT must be followed by GAUSS [K [r]] or SPLINE")
+            opt["fit"] = tok[1].upper()
+            if opt["fit"] == "GAUSS":
+                if len(tok) > 2:
+                    opt["fit_k"] = int(tok[2])
+                if len(tok) > 3:
+                    opt["fit_r"] = _to_float(tok[3])
+                if opt["fit_k"] < 0 or opt["fit_r"] <= 0.0:
+                    die("FIT GAUSS K r: K >= 1 (0 = default) and r > 0")
+        elif kw == "STITCH":
+            if len(tok) < 2 or tok[1].upper() not in STITCH_NAMES:
+                die("STITCH must be followed by NOAVG, AVERAGE, EXACT or HYBRID")
+            opt["stitch"] = STITCH_NAMES[tok[1].upper()]
+        elif kw == "BLOCKS":
+            opt["blocks"] = int(tok[1])
+            if opt["blocks"] < 2:
+                die("BLOCKS must be >= 2")
+        elif kw == "NDBLOCKS":
+            opt["ndblocks"] = int(tok[1])
+            if opt["ndblocks"] < 1:
+                die("NDBLOCKS must be >= 1")
+        elif kw == "MEMLIMIT":
+            opt["memlimit"] = _to_float(tok[1])
+        elif kw == "SCRATCH":
+            opt["scratch"] = tok[1]
+        else:
+            die(f"unknown keyword after the buckets: {raw.strip()!r}")
+    if opt["stitch"] is None:
+        opt["stitch"] = "EXACT" if opt["fit"] == "GAUSS" else "AVG"
+    if opt["fit"] == "SPLINE" and opt["stitch"] in ("EXACT", "HYBRID"):
+        die("STITCH EXACT / HYBRID need FIT GAUSS")
+
     return dict(nbucket=nbucket, ncv=ncv, iwrap=iwrap, icv_metad=icv_metad,
                 icv_bucket=icv_bucket, t_phys=t_phys, t_ext=t_ext,
-                bias_fact=bias_fact, buckets=buckets)
+                bias_fact=bias_fact, buckets=buckets, **opt)
 
 
 def nbins_from_grid(gmin: float, gmax: float, dgrid: float) -> int:
-    """Grid spacing -> number of bins (matches the stitching's ngrids)."""
+    """Grid spacing -> number of grid nodes."""
     return int(round((gmax - gmin) / dgrid)) + 1
 
 
@@ -228,7 +365,7 @@ def metad_indices(cfg: dict) -> list[int]:
     """0-based indices of the CVs that carry a metadynamics bias (icv_metad==1)."""
     idx = [i for i, m in enumerate(cfg["icv_metad"]) if m == 1]
     if not idx:
-        sys.exit("!!ERROR: at least one CV must have icv_metad==1")
+        die("at least one CV must have icv_metad==1")
     return idx
 
 
@@ -489,11 +626,7 @@ def vbias_worker(args) -> int:
 
 
 # =========================================================================== #
-#  Step 3: probability / free energy  ->  Pu.dat + gradients.dat   (serial)
-#  ncv == 1: F(s1) = -kT_cv ln P(s1) from the reweighted 1D histogram.
-#  ncv  > 1: same weights on the joint histogram, then marginalize every CV
-#            except the bucket CV at T_phys. Joint P and F are not stored.
-#            F(s1) = -kT_phys ln P(s1).
+#  Memory helpers
 # =========================================================================== #
 def _format_bytes(n: int) -> str:
     """Short RAM size for error messages."""
@@ -567,544 +700,1072 @@ def _available_memory_bytes() -> int | None:
     return _macos_available_memory()
 
 
-def _require_memory(nbytes: int, what: str) -> None:
-    """Refuse an allocation that does not fit in available RAM."""
+
+def _require_budget(cfg: dict, nproc: int) -> int:
+    """Memory budget in bytes for the histogram merge (MEMLIMIT or RAM/2)."""
+    if cfg["memlimit"] > 0.0:
+        return int(cfg["memlimit"] * 1024 ** 3)
     avail = _available_memory_bytes()
-    if avail is None or nbytes <= avail:
-        return
-    sys.exit(
-        f"!!ERROR: {what} needs {_format_bytes(nbytes)} but only "
-        f"{_format_bytes(avail)} is available. Coarsen the non-bucket CV grids "
-        f"in bucketsampling.inp."
-    )
-
-
-def _load_column(path: Path, col: int, label: str) -> np.ndarray:
-    """One numeric column as a contiguous 1D float64 array."""
-    try:
-        data = np.loadtxt(path, comments="#", ndmin=1, usecols=col)
-    except OSError:
-        sys.exit(f"!!ERROR: file not found while reading {label}: {path}")
-    arr = np.asarray(data, dtype=np.float64).reshape(-1)
-    if arr.size == 0:
-        sys.exit(f"!!ERROR: no data found in {label} ({path})")
-    return arr
-
-
-def _grid_axes(bucket: dict, ncv: int, folder: Path):
-    """Per-CV (gmin, spacing, nbin), using the same spacing as the 1D histogram."""
-    axes = []
-    for icv in range(ncv):
-        gmin, gmax, dg = bucket["grids"][icv]
-        nbin = nbins_from_grid(gmin, gmax, dg)
-        if nbin < 2 or not (gmax > gmin):
-            sys.exit(
-                f"!!ERROR: CV {icv + 1} grid in {folder} must span at least 2 points "
-                f"(gmin={gmin}, gmax={gmax}, dgrid={dg})"
-            )
-        ds = (float(gmax) - float(gmin)) / float(nbin - 1)
-        axes.append((float(gmin), ds, int(nbin)))
-    return axes
-
-
-def _logsumexp_positive_pow(block: np.ndarray, alpha: float, work: int) -> float:
-    """ln(sum block^alpha) over block > 0, reduced in small dummy chunks.
-
-    `block` is one contiguous s1 slice. A non-positive bin contributes nothing
-    (it is empty, not a floored free energy). An empty slice returns -inf.
-    """
-    acc = -np.inf
-    n = int(block.size)
-    for start in range(0, n, work):
-        piece = block[start:start + work]          # view into the histogram
-        pos = piece[piece > 0.0]                   # dummy: occupied bins only
-        if pos.size == 0:
-            continue
-        powered = alpha * np.log(pos)              # dummy
-        acc = float(np.logaddexp(acc, np.logaddexp.reduce(powered)))
-    return acc
-
-
-def _marginal_density(hist: np.ndarray, nbin_b: int, alpha: float, ds1: float,
-                      label: str, work: int = _HIST_WORK) -> np.ndarray:
-    """Normalized P(s1) from a joint weight histogram.
-
-    `hist` is C-contiguous with the bucket CV as axis 0, so each s1 slice is
-    one contiguous block and is reduced in place. The joint probability and
-    the n-dimensional free energy are never formed.
-
-    On a uniform grid, Z(s1) = ∫ exp(-F/kT_phys) ds_rest is proportional to
-    sum_rest H^alpha, alpha = T_ext/T_phys. The bin volume and the weight
-    total do not depend on s1, so they cancel when Z is normalized:
-    P(s1) = Z(s1) / ∫ Z ds1.
-    """
-    if nbin_b < 1 or hist.size % nbin_b != 0:
-        sys.exit("!!ERROR: internal joint-histogram size mismatch")
-    n_trans = hist.size // nbin_b
-    if alpha == 1.0:
-        # Equal temperatures: the marginal is the plain sum of the weights.
-        mass = np.empty(nbin_b, dtype=np.float64)
-        for i in range(nbin_b):
-            sl = hist[i * n_trans:(i + 1) * n_trans]
-            mass[i] = float(np.sum(sl, dtype=np.float64))
-        total = float(mass.sum())
-        if total <= 0.0:
-            sys.exit(f"!!ERROR: no frames fell inside the joint CV grid ({label})")
-        mass /= total * ds1
-        return mass
-
-    ln_s = np.empty(nbin_b, dtype=np.float64)
-    for i in range(nbin_b):
-        sl = hist[i * n_trans:(i + 1) * n_trans]
-        ln_s[i] = _logsumexp_positive_pow(sl, alpha, work)
-    finite = np.isfinite(ln_s)
-    if not bool(np.any(finite)):
-        sys.exit(f"!!ERROR: no frames fell inside the joint CV grid ({label})")
-    ln_z = float(np.logaddexp.reduce(ln_s[finite]))
-    prob = np.zeros(nbin_b, dtype=np.float64)
-    prob[finite] = np.exp(ln_s[finite] - ln_z - np.log(ds1))
-    if not bool(np.isfinite(prob).all()):
-        sys.exit(f"!!ERROR: non-finite probability while marginalizing ({label})")
-    return prob
-
-
-def _deposit_chunk(hist: np.ndarray, cvs: np.ndarray, weights: np.ndarray,
-                   axes, bucket_axis: int, hist_shape, bin_buf: np.ndarray,
-                   x_buf: np.ndarray) -> None:
-    """Add one frame chunk into the flat joint histogram. Uses dummy buffers."""
-    m = int(cvs.shape[0])
-    bins = bin_buf[:m]
-    x = x_buf[:m]
-    valid = np.ones(m, dtype=bool)
-    for d, (gmin, ds, nbin) in enumerate(axes):
-        np.subtract(cvs[:, d], gmin, out=x)
-        x /= ds
-        np.rint(x, out=x)
-        np.copyto(bins[:, d], x, casting="unsafe")  # rint values are integral
-        valid &= (bins[:, d] >= 0) & (bins[:, d] < nbin)
-    sel = np.flatnonzero(valid)
-    if sel.size == 0:
-        return
-    cols = [bins[sel, bucket_axis]]
-    for d in range(len(axes)):
-        if d != bucket_axis:
-            cols.append(bins[sel, d])
-    flat = np.ravel_multi_index(tuple(cols), hist_shape)
-    np.add.at(hist, flat, weights[sel])
-
-
-def _fill_joint_histogram(folder: Path, axes, bucket_axis: int,
-                          t_min: int, t_max: int, mtd_steps: int,
-                          w_cv: int, w_hill: int, kt_cv: float,
-                          frame_chunk: int = _HIST_FRAME_CHUNK) -> np.ndarray:
-    """Reweighted joint weight histogram, bucket CV stored as axis 0.
-
-    COLVAR is streamed into dummy frame buffers so the trajectory is not held
-    next to the histogram. vbias and c(t) are released before the caller
-    marginalizes.
-    """
-    ncv = len(axes)
-    nbin_b = axes[bucket_axis][2]
-    trans_bins = [axes[d][2] for d in range(ncv) if d != bucket_axis]
-    n_trans = 1
-    for nbin in trans_bins:
-        n_trans *= int(nbin)
-    n_total = int(nbin_b) * int(n_trans)
-    # Keep the CV dummy buffer near 16 MiB when ncv is large.
-    frame_chunk = max(1, min(int(frame_chunk), max(1, (16 * 1024 * 1024) // (8 * ncv))))
-    nbytes = n_total * int(np.dtype(np.float64).itemsize)
-    scratch_bytes = (
-        frame_chunk * ncv * 8 * 2                  # CV values and integer bins
-        + frame_chunk * 8 * 4                      # frame index, i_mtd, weight, rint
-        + _HIST_WORK * 8 * 3                       # log-sum-exp dummies
-    )
-    bin_txt = "x".join(str(ax[2]) for ax in axes)
-    what = f"joint histogram in {folder} ({bin_txt} bins)"
-    vbias = _load_column(folder / "vbias.dat", 1, "vbias.dat")
-    ct = _load_column(folder / "ct.dat", 1, "ct.dat")
-    if vbias.shape[0] < t_max:
-        sys.exit(f"!!ERROR: vbias.dat has {vbias.shape[0]} rows, need {t_max} in {folder}")
-    if mtd_steps < 1 or ct.shape[0] < mtd_steps:
-        sys.exit(f"!!ERROR: ct.dat has {ct.shape[0]} rows, need {mtd_steps} in {folder}")
-    # vbias and c(t) are already resident, so this is the RAM left for hist.
-    _require_memory(nbytes + scratch_bytes, what)
-
-    try:
-        hist = np.zeros(n_total, dtype=np.float64)
-        cv_buf = np.empty((frame_chunk, ncv), dtype=np.float64)
-        frame_buf = np.empty(frame_chunk, dtype=np.int64)
-        bin_buf = np.empty((frame_chunk, ncv), dtype=np.int64)
-        imd_buf = np.empty(frame_chunk, dtype=np.int64)
-        w_buf = np.empty(frame_chunk, dtype=np.float64)
-        x_buf = np.empty(frame_chunk, dtype=np.float64)
-    except (MemoryError, OverflowError):
-        sys.exit(
-            f"!!ERROR: failed to allocate {_format_bytes(nbytes)} for the {what}. "
-            f"Coarsen the non-bucket CV grids in bucketsampling.inp."
-        )
-    print(f"    joint histogram: {bin_txt} bins, {_format_bytes(nbytes)}")
-
-    hist_shape = (nbin_b, *trans_bins)
-    filled = 0
-    i_md = 0
-    colvar_path = folder / "COLVAR"
-
-    def _flush() -> None:
-        nonlocal filled
-        if filled == 0:
-            return
-        fr = frame_buf[:filled]
-        imd = imd_buf[:filled]
-        ww = w_buf[:filled]
-        np.multiply(fr, w_cv, out=imd)
-        imd //= w_hill
-        np.clip(imd, 1, mtd_steps, out=imd)
-        np.subtract(vbias[fr - 1], ct[imd - 1], out=ww)
-        ww /= kt_cv
-        np.exp(ww, out=ww)
-        _deposit_chunk(hist, cv_buf[:filled], ww, axes, bucket_axis, hist_shape,
-                       bin_buf, x_buf)
-        filled = 0
-
-    with colvar_path.open("r", encoding="utf-8", errors="replace") as fh:
-        for lineno, line in enumerate(fh, start=1):
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            i_md += 1
-            if i_md < t_min:
-                continue
-            if i_md > t_max:
-                break
-            fields = s.split()
-            if len(fields) < ncv + 1:
-                sys.exit(
-                    f"!!ERROR reading COLVAR ({colvar_path}) line {lineno}: "
-                    f"expected at least {ncv + 1} columns, got {len(fields)}"
-                )
-            try:
-                for d in range(ncv):
-                    cv_buf[filled, d] = _to_float(fields[d + 1])
-            except ValueError:
-                sys.exit(
-                    f"!!ERROR reading COLVAR ({colvar_path}) line {lineno}: "
-                    f"cannot parse as numbers: {s!r}"
-                )
-            frame_buf[filled] = i_md
-            filled += 1
-            if filled == frame_chunk:
-                _flush()
-    _flush()
-    del vbias, ct
-    return hist
-
-
-def _histogram_1d(folder: Path, bucket: dict, md_steps: int, mtd_steps: int,
-                  kt: float, icvb: int, gmin_b: float, griddiff: float,
-                  nbin_b: int, t_min: int, t_max: int) -> np.ndarray:
-    """One-CV reweighted histogram. Same binning and weights as before."""
-    colvar = np.loadtxt(folder / "COLVAR", comments="#", ndmin=2)[:md_steps]
-    cv1 = colvar[:, icvb]
-    vbias = np.loadtxt(folder / "vbias.dat", ndmin=2)[:, 1]
-    ct = np.loadtxt(folder / "ct.dat", ndmin=2)[:, 1]
-
-    i_md = np.arange(t_min, t_max + 1)
-    index1 = np.rint((cv1[i_md - 1] - gmin_b) / griddiff).astype(int) + 1
-    valid = (index1 >= 1) & (index1 <= nbin_b)
-
-    i_mtd = (i_md * bucket["w_cv"]) // bucket["w_hill"]
-    i_mtd = np.clip(i_mtd, 1, mtd_steps)
-
-    weight = np.exp((vbias[i_md - 1] - ct[i_mtd - 1]) / kt)
-
-    prob = np.zeros(nbin_b, dtype=np.float64)
-    np.add.at(prob, index1[valid] - 1, weight[valid])
-    den = float(weight[valid].sum())
-    prob *= 1.0 / (den * griddiff)
-    return prob
-
-
-def run_probability(folder: Path, cfg: dict, bucket: dict,
-                    md_steps: int, mtd_steps: int) -> None:
-    """Reweighted 1D P(s1) along the bucket CV, then spline gradients.dat.
-
-    One CV: F = -kT_cv ln P from the reweighted histogram.
-    Several CVs: marginalize the reweighted joint histogram at T_phys and set
-    F(s1) = -kT_phys ln P(s1). The joint arrays are not written.
-    """
-    kt_cv = KB * cfg["t_ext"]
-    if not (np.isfinite(kt_cv) and kt_cv > 0.0):
-        sys.exit("!!ERROR: T_ext must be positive")
-
-    ncv = int(cfg["ncv"])
-    icvb = int(cfg["icv_bucket"])                  # 1-based COLVAR column (time=col0)
-    if not (1 <= icvb <= ncv):
-        sys.exit("!!ERROR: icv_bucket out of range 1..ncv")
-    bucket_axis = icvb - 1
-
-    gmin_b, gmax_b, dgrid_b = bucket["grids"][bucket_axis]
-    nbin_b = nbins_from_grid(gmin_b, gmax_b, dgrid_b)
-    if nbin_b < 2:
-        sys.exit(f"!!ERROR: bucket CV grid must contain at least 2 points in {folder}")
-    griddiff = (gmax_b - gmin_b) / float(nbin_b - 1)
-
-    t_min = int(bucket["t_min"])
-    t_max = md_steps if int(bucket["t_max"]) < 0 else int(bucket["t_max"])
-    if t_max > md_steps:
-        sys.exit(f"!!ERROR: t_max ({t_max}) > md_steps ({md_steps}) in {folder}")
-
-    if ncv == 1:
-        prob = _histogram_1d(folder, bucket, md_steps, mtd_steps, kt_cv, icvb,
-                             gmin_b, griddiff, nbin_b, t_min, t_max)
-        fes = -kt_cv * np.log(np.maximum(MIN_PROB, prob))
-        how = "1D reweighted histogram"
-    else:
-        kt_phys = KB * cfg["t_phys"]
-        if not (np.isfinite(kt_phys) and kt_phys > 0.0):
-            sys.exit("!!ERROR: T_phys must be positive")
-        if t_min > t_max:
-            sys.exit(f"!!ERROR: t_min ({t_min}) > t_max ({t_max}) in {folder}")
-        alpha = float(cfg["t_ext"]) / float(cfg["t_phys"])
-        axes = _grid_axes(bucket, ncv, folder)
-        # Bin spacing and the s1 grid must be the same numbers.
-        gmin_b, griddiff, nbin_b = axes[bucket_axis]
-        hist = _fill_joint_histogram(
-            folder, axes, bucket_axis, t_min, t_max, mtd_steps,
-            int(bucket["w_cv"]), int(bucket["w_hill"]), float(kt_cv))
-        try:
-            prob = _marginal_density(hist, nbin_b, alpha, griddiff, str(folder))
-        finally:
-            del hist
-        fes = -kt_phys * np.log(np.maximum(MIN_PROB, prob))
-        how = f"{ncv}-CV marginal at T_phys={cfg['t_phys']}"
-
-    s1 = gmin_b + np.arange(nbin_b) * griddiff
-
-    with (folder / "Pu.dat").open("w") as fh:
-        for si, pi, fi in zip(s1, prob, fes):
-            fh.write(f" {si:.10g} {pi:.10g} {fi:.10g}\n")
-
-    if nbin_b <= SPLINE_K:
-        sys.exit(f"!!ERROR: need > {SPLINE_K} grid points for the spline in {folder}")
-    spl = UnivariateSpline(s1, fes, s=0, k=SPLINE_K)
-    der = spl.derivative(1)
-    x_inner = gmin_b + dgrid_b * np.arange(nbin_b - 1)   # gmin .. gmax-dgrid
-    with (folder / "gradients.dat").open("w") as fh:     # s, fes(s), dF/ds
-        for xi in x_inner:
-            fh.write("%.6f %.6f %.6f \n" % (xi, float(spl(xi)), float(der(xi))))
-
-    print(f"    Pu.dat + gradients.dat written  ({how}, window {t_min}..{t_max}, "
-          f"{nbin_b - 1} inner grid points)")
+    if avail is None or avail <= 0:
+        avail = 4 * 1024 ** 3
+    return max(64 * 1024 ** 2, avail // 2 // max(1, nproc))
 
 
 # =========================================================================== #
-#  Final stitching: mean-force integration (inlined reweight_MF_new logic)
+#  Grids: the bucket-CV lattice and the axes of the other CVs
 # =========================================================================== #
-def run_reweight(inp_path: Path, root: Path, verbose: bool) -> int:
-    """1D mean-force integration + optional 2D free-energy surface."""
-    rdr = InputReader(Path(inp_path).read_text())
+class Axis:
+    """Nearest-node binning on gmin + j*d, j = 0..n-1 (n unique nodes if circ)."""
 
-    nbucket = rdr.one_int("nbucket")
-    ncv = rdr.one_int("ncv")
-    rdr.ints(ncv, "iwrap")                         # read, unused here
-    rdr.ints(ncv, "icv_metad")                     # read, unused here
-    icv_bucket = rdr.one_int("icv_bucket")
-    _kt0, kt = rdr.floats(2, "kt0 kt")
-    rdr.floats(1, "deltaT")                        # read, unused here
+    def __init__(self, cv: int, gmin: float, d: float, n: int, periodic: bool,
+                 circ: bool, stride: int = 1):
+        self.cv, self.gmin, self.d, self.n = int(cv), float(gmin), float(d), int(n)
+        self.periodic, self.circ, self.stride = bool(periodic), bool(circ), int(stride)
 
-    print(f" (Info) nbucket=       {nbucket}")
-    print(f" (Info) ncv=           {ncv}")
-    print(f" (Info) icv_bucket=    {icv_bucket}")
-    print(f" (Info) kt=            {kt}")
+    def as_tuple(self):
+        return (self.cv, self.gmin, self.d, self.n, self.periodic, self.circ, self.stride)
 
-    if not (1 <= icv_bucket <= ncv):
-        sys.exit("!!ERROR: icv_bucket out of range 1..ncv")
+    def bin(self, x: np.ndarray) -> np.ndarray:
+        """0-based node index of each value; -1 outside the grid."""
+        x = np.asarray(x, dtype=np.float64)
+        if self.periodic:                       # wrap into [gmin - d/2, gmin - d/2 + 2 pi)
+            x0 = self.gmin - 0.5 * self.d
+            x = x - TWOPI * np.floor((x - x0) / TWOPI)
+        j = np.floor((x - self.gmin) / self.d + 0.5).astype(np.int64)
+        if self.circ:
+            j %= self.n
+        j[(j < 0) | (j >= self.n)] = -1
+        return j
 
-    bucket_folder: list[str] = []
-    gridmin = np.zeros((nbucket, ncv))
-    gridmax = np.zeros((nbucket, ncv))
-    dgrids = np.zeros((nbucket, ncv))
-    ngrids = np.zeros((nbucket, ncv), dtype=int)
-    t_min = np.zeros(nbucket, dtype=int)
-    t_max = np.zeros(nbucket, dtype=int)
-    w_cv = np.zeros(nbucket, dtype=int)
-    w_hill = np.zeros(nbucket, dtype=int)
 
-    for ib in range(nbucket):
-        bucket_folder.append(rdr.tokens(f"bucket folder #{ib + 1}")[0])
+class Layout:
+    """All grids of a run (built once from the input)."""
+
+    def __init__(self, cfg: dict):
+        ncv = cfg["ncv"]
+        self.ncv = ncv
+        self.icvb = icvb = cfg["icv_bucket"] - 1
+        bks = cfg["buckets"]
+        per_b = cfg["iwrap"][icvb] == 1
+
+        # ---- bucket CV: windows tiling the global lattice ------------------- #
+        raw = []
+        for ib, b in enumerate(bks):
+            gmin, gmax, dg = b["grids"][icvb]
+            nb = nbins_from_grid(gmin, gmax, dg)
+            if nb < 2 or not gmax > gmin:
+                die(f"bucket {ib + 1}: the bucket-CV grid must span at least 2 nodes")
+            raw.append((gmin, gmax, (gmax - gmin) / (nb - 1), nb))
+        d1 = raw[0][2]
+        for ib in range(len(raw) - 1):
+            if abs(raw[ib][2] - raw[ib + 1][2]) > GRID_ERR:
+                die("grid spacing along the bucket CV must be the same in all buckets")
+            if abs(raw[ib][1] - raw[ib + 1][0]) > GRID_ERR:
+                die(f"gridmax of bucket {ib + 1} must equal gridmin of bucket {ib + 2} "
+                    "(the buckets must tile the bucket CV)")
+            if raw[ib + 1][0] < raw[ib][0]:
+                die("gridmin values must increase along the buckets")
+        self.gmin1, self.gmax1, self.d1 = raw[0][0], raw[-1][1], d1
+        nn = int(round((self.gmax1 - self.gmin1) / d1)) + 1
+        self.glob_per = per_b and spans_two_pi(self.gmin1, self.gmax1, d1)
+        self.ngrid1 = nn - 1 if self.glob_per else nn
+        self.s1 = self.gmin1 + d1 * np.arange(self.ngrid1)
+
+        self.win = []                            # per bucket: Axis + global nodes
+        for ib, (gmin, gmax, _d, nb) in enumerate(raw):
+            full = per_b and spans_two_pi(gmin, gmax, d1)
+            ns = nb - 1 if full else nb
+            ax = Axis(icvb, gmin, d1, ns, per_b, full)
+            node0 = int(round((gmin - self.gmin1) / d1))
+            gn = node0 + np.arange(ns)
+            if self.glob_per:
+                gn %= self.ngrid1
+            if gn.min() < 0 or gn.max() >= self.ngrid1:
+                die(f"bucket {ib + 1}: window outside the bucket-CV lattice")
+            self.win.append(dict(ax=ax, ns=ns, full=full, gnode=gn,
+                                 s=gmin + d1 * np.arange(ns)))
+
+        # ---- other CVs: the same grid in every bucket ----------------------- #
+        self.others = []
+        stride = 1
         for icv in range(ncv):
-            gmin, gmax, dg = rdr.floats(3, f"grid (bucket {ib + 1}, cv {icv + 1})")
-            gridmin[ib, icv], gridmax[ib, icv], dgrids[ib, icv] = gmin, gmax, dg
-            ngrids[ib, icv] = int(round((gmax - gmin) / dg)) + 1
-            print(f" grids info {ib + 1:8d}{icv + 1:8d}"
-                  f"{gmin:16.4f}{gmax:16.4f}{dg:16.4f}{ngrids[ib, icv]:8d}")
-        t_min[ib], t_max[ib] = rdr.ints(2, f"t_min t_max (bucket {ib + 1})")
-        w_cv[ib], w_hill[ib] = rdr.ints(2, f"w_cv w_hill (bucket {ib + 1})")
+            if icv == icvb:
+                continue
+            g0 = bks[0]["grids"][icv]
+            for ib, b in enumerate(bks[1:], start=2):
+                if any(abs(a - c) > GRID_ERR for a, c in zip(g0, b["grids"][icv])):
+                    die(f"the grid of CV {icv + 1} in bucket {ib} differs from bucket 1; "
+                        "the grids of the non-bucket CVs must be the same in all buckets")
+            gmin, gmax, dg = g0
+            nb = nbins_from_grid(gmin, gmax, dg)
+            if nb < 2 or not gmax > gmin:
+                die(f"CV {icv + 1}: the grid must span at least 2 nodes")
+            d = (gmax - gmin) / (nb - 1)
+            per = cfg["iwrap"][icv] == 1
+            circ = per and spans_two_pi(gmin, gmax, d)
+            n = nb - 1 if circ else nb
+            self.others.append(Axis(icv, gmin, d, n, per, circ, stride))
+            stride *= n
+        self.nt = stride                         # bins of the other CVs
+        self.dvol = float(np.prod([a.d for a in self.others])) if self.others else 1.0
 
-    icvb = icv_bucket - 1
+    def other(self, icv: int) -> Axis:
+        for a in self.others:
+            if a.cv == icv:
+                return a
+        raise KeyError(icv)
 
-    for ib in range(nbucket - 1):
-        if abs(dgrids[ib, icvb] - dgrids[ib + 1, icvb]) > GRID_ERR:
-            sys.exit("!!ERROR: grid spacing along the bucket CV must be the same")
-        if gridmin[ib, icvb] > gridmin[ib + 1, icvb]:
-            sys.exit("!!ERROR: gridmin values must increase along the buckets")
-        if gridmax[ib, icvb] > gridmax[ib + 1, icvb]:
-            sys.exit("!!ERROR: gridmax values must increase along the buckets")
-        if abs(gridmax[ib, icvb] - gridmin[ib + 1, icvb]) > GRID_ERR:
-            sys.exit("!!ERROR: gridmax of bucket i must equal gridmin of bucket i+1")
 
-    print_2d = False
-    icv2 = gridmin2 = gridmax2 = dgrid2 = None
-    marker = rdr.raw_line()
-    if marker is not None and "PRINT2D" in marker:
-        print_2d = True
-        tok = rdr.tokens("PRINT2D grid (icv2 gridmin2 gridmax2 dgrid2)")
-        if len(tok) < 4:
-            sys.exit("!!ERROR reading the 2nd-dimension grid for the 2D free energy")
-        icv2 = int(tok[0])
-        gridmin2, gridmax2, dgrid2 = (_to_float(t) for t in tok[1:4])
-        print(f" {icv2} {gridmin2} {gridmax2} {dgrid2}")
-        if gridmax2 <= gridmin2:
-            sys.exit("!!ERROR: gridmax2 must be greater than gridmin2")
-        if icv2 == icv_bucket:
-            sys.exit("!!ERROR: the 2nd CV cannot be the bucket CV")
-        if not (1 <= icv2 <= ncv):
-            sys.exit("!!ERROR: icv2 out of range 1..ncv")
+# =========================================================================== #
+#  Step 3: n-D histogram of a bucket (parallel over COLVAR byte ranges)
+#
+#  A frame inside the bucket's window goes to node k of the window and, if it
+#  is inside the grids of the other CVs, to their flat bin t (first other CV
+#  fastest).  It adds its weight to
+#    marg[b1, k]      (BLOCKS time blocks; all frames of the window, i.e. the
+#                      integral over the other CVs including the frames
+#                      outside their grids -> P_h(s1))
+#    w2[k]            (sum of w^2: Kish effective sample size)
+#    wout[k]          (the part of marg outside the other CVs' grids)
+#    H[k, bn, t]      (NDBLOCKS time blocks, sparse: flat index (k*nbn+bn)*nt+t)
+#  Each worker writes its sparse partial sums per slab group of window nodes
+#  to scratch files; the parent merges them group by group (memory mode: one
+#  group kept in RAM; disk mode: merged groups kept on disk).
+# =========================================================================== #
+def _range_bounds(path, nwork: int) -> list[int]:
+    """Byte offsets splitting a file into nwork ranges at line starts."""
+    size = os.path.getsize(path)
+    cuts = [size * r // nwork for r in range(nwork + 1)]
+    with open(path, "rb") as f:
+        for r in range(1, nwork):
+            if cuts[r] <= 0:
+                continue
+            f.seek(cuts[r] - 1)
+            f.readline()
+            cuts[r] = max(f.tell(), cuts[r - 1])
+    for r in range(1, nwork + 1):
+        cuts[r] = max(cuts[r], cuts[r - 1])
+    cuts[nwork] = size
+    return cuts
+
+
+def _count_range(path: str, start: int, end: int) -> int:
+    return sum(_count_data_lines(b) for b in _iter_blocks(path, start, end))
+
+
+def _reduce_sorted(idx: np.ndarray, w: np.ndarray):
+    """Sum w over equal idx -> (unique sorted idx, sums)."""
+    if idx.size == 0:
+        return idx, w
+    order = np.argsort(idx, kind="stable")
+    idx = idx[order]
+    w = w[order]
+    first = np.empty(idx.size, dtype=bool)
+    first[0] = True
+    np.not_equal(idx[1:], idx[:-1], out=first[1:])
+    starts = np.flatnonzero(first)
+    return idx[starts], np.add.reduceat(w, starts)
+
+
+def _process_range(spec: dict, rank: int, start: int, end: int, line0: int) -> dict:
+    """Histogram the frames of one byte range (line0 data lines precede it)."""
+    ns, nt = spec["ns"], spec["nt"]
+    nb1, nbn = spec["nblk1"], spec["nblkn"]
+    axb = Axis(*spec["axb"])
+    others = [Axis(*a) for a in spec["others"]]
+    vbias = np.load(spec["vbias_npy"], mmap_mode="r")
+    ct = np.load(spec["ct_npy"], mmap_mode="r")
+    t_min, t_max, nwin = spec["t_min"], spec["t_max"], spec["nwin"]
+    kt, shift = spec["kt"], spec["shift"]
+    gofk = np.asarray(spec["group_of_node"], dtype=np.int64)
+    gbound = np.asarray(spec["group_flat_lo"], dtype=np.int64)   # ngroup + 1 bounds
+    ngroup = gbound.size - 1
+
+    marg = np.zeros(nb1 * ns)
+    w2 = np.zeros(ns)
+    wout = np.zeros(ns)
+    nfr = np.zeros(ns, dtype=np.int64)
+    nout = np.zeros(ns, dtype=np.int64)
+    n_lines = 0
+    handles = {}
+    try:
+        for buf in _iter_blocks(spec["colvar"], start, end):
+            x = _parse_block(buf, spec["ncv"] + 1, f"COLVAR ({spec['colvar']})")
+            m = x.shape[0]
+            i_md = line0 + n_lines + 1 + np.arange(m, dtype=np.int64)
+            n_lines += m
+            sel = (i_md >= t_min) & (i_md <= t_max)
+            if not sel.any():
+                continue
+            x = x[sel]
+            i_md = i_md[sel]
+            k = axb.bin(x[:, 1 + axb.cv])
+            ok = k >= 0
+            if not ok.any():
+                continue
+            x, i_md, k = x[ok], i_md[ok], k[ok]
+            imd = np.clip(i_md * spec["w_cv"] // spec["w_hill"], 1, spec["mtd_steps"])
+            w = np.exp((vbias[i_md - 1] - ct[imd - 1]) / kt - shift)
+            r = i_md - t_min
+            b1 = r * nb1 // nwin
+            bn = r * nbn // nwin
+            marg += np.bincount(b1 * ns + k, weights=w, minlength=nb1 * ns)
+            w2 += np.bincount(k, weights=w * w, minlength=ns)
+            nfr += np.bincount(k, minlength=ns)
+            t = np.zeros(k.size, dtype=np.int64)
+            inside = np.ones(k.size, dtype=bool)
+            for ax in others:
+                j = ax.bin(x[:, 1 + ax.cv])
+                inside &= j >= 0
+                t += np.where(j >= 0, j, 0) * ax.stride
+            if not inside.all():
+                out = ~inside
+                wout += np.bincount(k[out], weights=w[out], minlength=ns)
+                nout += np.bincount(k[out], minlength=ns)
+            flat = (k[inside] * nbn + bn[inside]) * nt + t[inside]
+            fu, wu = _reduce_sorted(flat, w[inside])
+            cut = np.searchsorted(fu, gbound)
+            for g in range(ngroup):
+                if cut[g + 1] > cut[g]:
+                    if g not in handles:
+                        base = f"{spec['prefix']}_g{g}_r{rank}"
+                        handles[g] = (open(base + ".idx", "ab"), open(base + ".w", "ab"))
+                    fi, fw = handles[g]
+                    fu[cut[g]:cut[g + 1]].tofile(fi)
+                    wu[cut[g]:cut[g + 1]].tofile(fw)
+    finally:
+        for fi, fw in handles.values():
+            fi.close()
+            fw.close()
+    del gofk
+    return dict(marg=marg.reshape(nb1, ns), w2=w2, wout=wout, nfr=nfr, nout=nout,
+                n_lines=n_lines)
+
+
+def _sum_results(results: list[dict]) -> dict:
+    out = {key: sum(r[key] for r in results) for key in
+           ("marg", "w2", "wout", "nfr", "nout", "n_lines")}
+    return out
+
+
+def hist_worker_mpi(args) -> int:
+    """Hidden mode: one MPI rank of the histogram of one bucket."""
+    from mpi4py import MPI
+    comm = MPI.COMM_WORLD
+    rank, size = comm.Get_rank(), comm.Get_size()
+    with open(args.spec, "rb") as fh:
+        spec = pickle.load(fh)
+    cuts = _range_bounds(spec["colvar"], size)
+    n = _count_range(spec["colvar"], cuts[rank], cuts[rank + 1])
+    counts = comm.allgather(n)
+    res = _process_range(spec, rank, cuts[rank], cuts[rank + 1], int(sum(counts[:rank])))
+    allres = comm.gather(res, root=0)
+    if rank == 0:
+        tot = _sum_results(allres)
+        np.savez(spec["result"], **tot)
+    comm.Barrier()
+    return 0
+
+
+class BucketHist:
+    """Merged n-D histogram of one bucket (sparse; RAM or disk) + marginals."""
+
+    def __init__(self, prefix: str, ns: int, nbn: int, nt: int, groups, on_disk: bool):
+        self.prefix, self.ns, self.nbn, self.nt = prefix, ns, nbn, nt
+        self.groups = groups                     # list of (k_lo, k_hi) inclusive
+        self.on_disk = on_disk
+        self.data = {}                           # g -> (idx, w) in RAM
+        self._cache = (None, None, None)
+
+    def merge(self) -> int:
+        """Merge the workers' partial files group by group; return entries."""
+        nent = 0
+        for g in range(len(self.groups)):
+            fi = sorted(Path(self.prefix).parent.glob(Path(self.prefix).name + f"_g{g}_r*.idx"))
+            idx = [np.fromfile(f, dtype=np.int64) for f in fi]
+            ww = [np.fromfile(str(f)[:-4] + ".w", dtype=np.float64) for f in fi]
+            idx = np.concatenate(idx) if idx else np.empty(0, dtype=np.int64)
+            ww = np.concatenate(ww) if ww else np.empty(0)
+            idx, ww = _reduce_sorted(idx, ww)
+            nent += idx.size
+            for f in fi:
+                os.remove(f)
+                os.remove(str(f)[:-4] + ".w")
+            if self.on_disk:
+                idx.tofile(f"{self.prefix}_g{g}.idx")
+                ww.tofile(f"{self.prefix}_g{g}.w")
+            else:
+                self.data[g] = (idx, ww)
+        return nent
+
+    def _group(self, g: int):
+        if not self.on_disk:
+            return self.data[g]
+        if self._cache[0] != g:
+            p = f"{self.prefix}_g{g}"
+            idx = np.fromfile(p + ".idx", dtype=np.int64) if os.path.getsize(p + ".idx") else \
+                np.empty(0, dtype=np.int64)
+            ww = np.fromfile(p + ".w", dtype=np.float64) if os.path.getsize(p + ".w") else \
+                np.empty(0)
+            self._cache = (g, idx, ww)
+        return self._cache[1], self._cache[2]
+
+    def node(self, k: int):
+        """Entries of window node k: (block, other-CV bin t, weight)."""
+        g = next(i for i, (lo, hi) in enumerate(self.groups) if lo <= k <= hi)
+        idx, ww = self._group(g)
+        lo = k * self.nbn * self.nt
+        a, b = np.searchsorted(idx, [lo, lo + self.nbn * self.nt])
+        rel = idx[a:b] - lo
+        return rel // self.nt, rel % self.nt, ww[a:b]
+
+
+def build_histogram(ib: int, cfg: dict, lay: Layout, folder: Path, md_steps: int,
+                    mtd_steps: int, scratch: Path, nworkers: int, use_mpi: bool,
+                    env: dict, budget_left: list) -> tuple:
+    """n-D histogram of bucket ib -> (BucketHist, marginal dict)."""
+    bk = cfg["buckets"][ib]
+    w = lay.win[ib]
+    ns, nt = w["ns"], lay.nt
+    nb1, nbn = cfg["blocks"], cfg["ndblocks"]
+    t_min = int(bk["t_min"])
+    t_max = md_steps if int(bk["t_max"]) < 0 else int(bk["t_max"])
+    if t_max > md_steps:
+        die(f"t_max ({t_max}) > md_steps ({md_steps}) in {folder}")
+    if t_min < 1 or t_min > t_max:
+        die(f"t_min ({t_min}) must be in 1..t_max ({t_max}) in {folder}")
+    nwin = t_max - t_min + 1
+    if nwin < max(nb1, nbn):
+        die(f"fewer frames ({nwin}) than time blocks in {folder}")
+    kt = KB * cfg["t_ext"]
+
+    # weights: exp((V - c)/kT_ext - shift); shift = max over the frames used
+    vbias = load_column_fast(folder / "vbias.dat", 1, "vbias.dat")
+    ct = load_column_fast(folder / "ct.dat", 1, "ct.dat")
+    if vbias.size < t_max:
+        die(f"vbias.dat has {vbias.size} rows, need {t_max} in {folder} (use --force)")
+    if ct.size < mtd_steps:
+        die(f"ct.dat has {ct.size} rows, need {mtd_steps} in {folder} (use --force)")
+    i_md = np.arange(t_min, t_max + 1, dtype=np.int64)
+    imd = np.clip(i_md * bk["w_cv"] // bk["w_hill"], 1, mtd_steps)
+    shift = float(np.max((vbias[i_md - 1] - ct[imd - 1]) / kt))
+    del i_md, imd
+    tag = f"b{ib + 1}"
+    vb_npy, ct_npy = scratch / f"{tag}_vbias.npy", scratch / f"{tag}_ct.npy"
+    np.save(vb_npy, vbias)
+    np.save(ct_npy, ct)
+    del vbias, ct
+
+    # memory or disk mode: the merge of a group needs ~48 bytes per entry
+    est = min(nwin, ns * nbn * nt)
+    need_merge = 48 * est
+    keep = 16 * est
+    if need_merge <= budget_left[1] and keep <= budget_left[0]:
+        on_disk, ngroup = False, 1
+        budget_left[0] -= keep
     else:
-        print(" Warning! Free Energy 2D will not be printed")
+        on_disk = True
+        ngroup = int(min(ns, max(2, math.ceil(need_merge / max(1, budget_left[1])))))
+    edges = np.linspace(0, ns, ngroup + 1).round().astype(int)
+    groups = [(int(edges[g]), int(edges[g + 1]) - 1) for g in range(ngroup)
+              if edges[g + 1] > edges[g]]
+    gofk = np.zeros(ns, dtype=np.int64)
+    for g, (lo, hi) in enumerate(groups):
+        gofk[lo:hi + 1] = g
+    gflat = [lo * nbn * nt for lo, _ in groups] + [ns * nbn * nt]
 
-    kt = KB * kt
+    prefix = str(scratch / f"{tag}_hist")
+    spec = dict(colvar=str(folder / "COLVAR"), ncv=lay.ncv, ns=ns, nt=nt, nblk1=nb1,
+                nblkn=nbn, axb=w["ax"].as_tuple(), others=[a.as_tuple() for a in lay.others],
+                vbias_npy=str(vb_npy), ct_npy=str(ct_npy), t_min=t_min, t_max=t_max,
+                nwin=nwin, kt=kt, shift=shift, w_cv=bk["w_cv"], w_hill=bk["w_hill"],
+                mtd_steps=mtd_steps, group_of_node=gofk, group_flat_lo=gflat,
+                prefix=prefix, result=str(scratch / f"{tag}_result.npz"))
 
-    ngrid1 = int(sum(ngrids[ib, icvb] - 1 for ib in range(nbucket)))
-    print(f" (Info) Number of grids along bucket CV = {ngrid1}")
-    print(" (Info) Taking units of energy as kJ/mol (check simulation outputs!)")
+    t0 = time.time()
+    colvar = spec["colvar"]
+    if use_mpi and nworkers > 1:
+        spec_path = scratch / f"{tag}_spec.pkl"
+        with open(spec_path, "wb") as fh:
+            pickle.dump(spec, fh)
+        cmd = ["mpirun",
+               "--mca", "orte_tmpdir_base", env.get("TMPDIR", "/tmp"),
+               "--mca", "pmix_server_tmpdir", env.get("TMPDIR", "/tmp"),
+               "-np", str(nworkers), sys.executable, str(SCRIPT_PATH), "x",
+               "--hist-worker", "--spec", str(spec_path)]
+        subprocess.run(cmd, env=env, check=True)
+        with np.load(spec["result"]) as z:
+            tot = {key: z[key] for key in z.files}
+        how = f"mpirun -np {nworkers}"
+    elif nworkers > 1:
+        import multiprocessing as mp
+        cuts = _range_bounds(colvar, nworkers)
+        with mp.get_context().Pool(nworkers) as pool:
+            counts = pool.starmap(_count_range,
+                                  [(colvar, cuts[r], cuts[r + 1]) for r in range(nworkers)])
+            line0 = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(int)
+            res = pool.starmap(_process_range,
+                               [(spec, r, cuts[r], cuts[r + 1], int(line0[r]))
+                                for r in range(nworkers)])
+        tot = _sum_results(res)
+        how = f"{nworkers} processes"
+    else:
+        tot = _process_range(spec, 0, 0, os.path.getsize(colvar), 0)
+        how = "1 process"
+    if int(tot["n_lines"]) != md_steps:
+        die(f"COLVAR line count changed while reading {folder}: {tot['n_lines']} vs {md_steps}")
+    h = BucketHist(prefix, ns, nbn, nt, groups, on_disk)
+    nent = h.merge()
+    for p in (vb_npy, ct_npy):
+        os.remove(p)
+    tot["time"] = time.time() - t0
+    tot["how"] = how
+    tot["nent"] = nent
+    tot["t_min"], tot["t_max"] = t_min, t_max
+    return h, tot
 
-    gridmin1 = gridmin[0, icvb]
-    gridmax1 = gridmax[nbucket - 1, icvb]          
-    dgrid1 = dgrids[0, icvb]
 
-    ngrid2 = None
-    if print_2d:
-        ngrid2 = int(round((gridmax2 - gridmin2) / dgrid2)) + 1
-        print(f" ngrid2= {ngrid2}")
+# =========================================================================== #
+#  Step 4-5: marginal F_h(s1), jackknife errors, SPLINE / GAUSS fit
+# =========================================================================== #
+class GBasis:
+    """F(s) = c_0 + sum_k c_k phi_k(s); Gaussians, or von Mises on a full circle."""
 
-    if verbose:
-        print(" Grid (info) along the bucket CV")
-        idx = 0
-        for ib in range(nbucket):
-            for ibin in range(1, ngrids[ib, icvb]):
-                idx += 1
-                s = gridmin[ib, icvb] + (ibin - 1) * dgrids[ib, icvb]
-                print(f" bin index= {idx}  ibucket= {ib + 1}"
-                      f"  bucket bin index= {ibin}  grid= {s}")
+    def __init__(self, lo: float, hi: float, K: int, r: float, circ: bool):
+        self.circ = circ
+        if circ:
+            self.nb, self.h = K, TWOPI / K
+        else:
+            self.nb, self.h = K + 1, (hi - lo) / K
+        self.w = r * self.h
+        self.kappa = 1.0 / self.w ** 2
+        self.mu = lo + self.h * np.arange(self.nb)
 
-    # ----- 1D: F(bucket CV) by trapezoidal integration of dF/ds -------------- #
-    dfds = np.empty(ngrid1)
-    idx = 0
-    for ib in range(nbucket):
-        n_inner = ngrids[ib, icvb] - 1
-        grad = load_table(root / bucket_folder[ib] / "gradients.dat",
-                          f"gradients.dat (bucket {ib + 1})", min_cols=3)
-        if grad.shape[0] != n_inner:
-            sys.exit(f"!!ERROR: gradients.dat for bucket {ib + 1} has {grad.shape[0]} "
-                     f"rows, expected {n_inner}")
-        for ibin in range(1, n_inner + 1):
-            s_expected = gridmin[ib, icvb] + (ibin - 1) * dgrids[ib, icvb]
-            if verbose:
-                print(f" (Dbg-Info) Reading MF of bucket {ib + 1} for grid = {s_expected}")
-            if abs(grad[ibin - 1, 0] - s_expected) > GRID_ERR:
-                sys.exit(f"!!ERROR: grid mismatch in gradients.dat (bucket {ib + 1}, "
-                         f"row {ibin}): file s={grad[ibin - 1, 0]}, expected {s_expected}")
-            dfds[idx] = grad[ibin - 1, 2]
-            idx += 1
+    def rows(self, s: np.ndarray):
+        s = np.atleast_1d(np.asarray(s, dtype=np.float64))
+        d = s[:, None] - self.mu[None, :]
+        if self.circ:
+            phi = np.exp(self.kappa * (np.cos(d) - 1.0))
+            dphi = -self.kappa * np.sin(d) * phi
+        else:
+            phi = np.exp(-0.5 * (d / self.w) ** 2)
+            dphi = -(d / self.w ** 2) * phi
+        one = np.ones((s.size, 1))
+        return np.hstack([one, phi]), np.hstack([0.0 * one, dphi])
 
-    fes1 = np.zeros(ngrid1)
-    increments = 0.5 * dgrid1 * (dfds[:-1] + dfds[1:])
-    fes1[:-1] = np.cumsum(increments)[: ngrid1 - 1]
+    def fit(self, x, y, sig):
+        """Weighted least squares with a tiny ridge -> (c, chi2) or (None, None)."""
+        p = self.nb + 1
+        if x.size <= p:
+            return None, None
+        phi, _ = self.rows(x)
+        a = phi / sig[:, None]
+        rhs = y / sig
+        lam = RIDGE * float(np.sum(a * a)) / p
+        ridge = np.zeros((self.nb, p))
+        ridge[np.arange(self.nb), np.arange(1, p)] = math.sqrt(lam)
+        A = np.vstack([a, ridge])
+        R = np.concatenate([rhs, np.zeros(self.nb)])
+        q, r = np.linalg.qr(A)
+        c = np.linalg.solve(r, q.T @ R)
+        chi2 = float(np.sum(((y - phi @ c) / sig) ** 2))
+        return c, chi2
 
-    s1_grid = gridmin1 + np.arange(ngrid1) * dgrid1
+    def eval(self, c, s):
+        phi, dphi = self.rows(s)
+        return phi @ c, dphi @ c
 
-    print(" (Info) Grid points along the bucket CV (trapezoidal mean-force integration):")
-    for ibin in range(ngrid1 - 1):
-        print(f"   bin {ibin + 1:6d}   s = {s1_grid[ibin]:16.8f}   F = {fes1[ibin]:16.8f}")
+
+def _spline(x, y, circ: bool):
+    """Interpolating spline through (x, y) -> callables f(s), df(s)."""
+    if circ:
+        xs = np.append(x, x[0] + TWOPI)
+        ys = np.append(y, y[0])
+        cs = CubicSpline(xs, ys, bc_type="periodic")
+        x0 = xs[0]
+
+        def f(s):
+            return cs(x0 + np.mod(np.asarray(s) - x0, TWOPI))
+
+        def df(s):
+            return cs(x0 + np.mod(np.asarray(s) - x0, TWOPI), 1)
+        return f, df
+    spl = UnivariateSpline(x, y, s=0, k=SPLINE_K)
+    der = spl.derivative(1)
+    return spl, der
+
+
+def fit_bucket(ib: int, cfg: dict, lay: Layout, tot: dict) -> dict:
+    """F_h(s1) from the marginal, its errors, and the fit with its mean force."""
+    w = lay.win[ib]
+    s, ns, circ = w["s"], w["ns"], w["full"]
+    d = lay.d1
+    kt = KB * cfg["t_ext"]
+    W = np.asarray(tot["marg"], dtype=np.float64)          # (nblk1, ns)
+    nb1 = W.shape[0]
+    Wn = W.sum(axis=0)
+    Wtot = float(Wn.sum())
+    if Wtot <= 0.0:
+        die(f"bucket {ib + 1}: no frame inside the window")
+    P = Wn / (Wtot * d)
+    F = np.full(ns, np.nan)
+    F[Wn > 0] = -kt * np.log(P[Wn > 0])
+    Wj = Wn[None, :] - W
+    Wtj = Wtot - W.sum(axis=1)
+    used = (Wn > 0) & np.all(Wj > 0, axis=0)
+    sig = np.full(ns, np.nan)
+    neff = np.zeros(ns)
+    pos = tot["w2"] > 0
+    neff[pos] = Wn[pos] ** 2 / tot["w2"][pos]
+    if used.any():
+        fju = -kt * np.log(Wj[:, used])
+        sig[used] = np.sqrt((nb1 - 1) / nb1 * np.sum((fju - fju.mean(0)) ** 2, axis=0))
+        sig[used] = np.maximum(sig[used], kt / np.sqrt(neff[used]))
+    Fj = np.full((nb1, ns), np.nan)
+    Fj[:, used] = -kt * np.log(Wj[:, used] / (Wtj[:, None] * d))
+    nfit = int(used.sum())
+    if nfit == 0:
+        die(f"bucket {ib + 1}: no node of the window is sampled in every time block")
+    if circ:
+        klo, khi = 0, ns - 1
+    else:
+        klo = int(np.argmax(used))
+        khi = int(ns - 1 - np.argmax(used[::-1]))
+    xf, yf, sf = s[used], F[used], sig[used]
+    rng = np.arange(klo, khi + 1)
+    ffit = np.full(ns, np.nan)
+    dfit = np.zeros(ns)
+    ffit_j = np.full((nb1, ns), np.nan)
+    dfit_j = np.zeros((nb1, ns))
+    rep = dict(nfit=nfit, klo=klo, khi=khi)
+    if cfg["fit"] == "GAUSS":
+        K = cfg["fit_k"] if cfg["fit_k"] > 0 else max(2, (khi - klo + 1) // 2)
+        reduced = False
+        while not ((K + 1 < nfit) if circ else (K + 2 < nfit)):
+            K -= 1
+            reduced = True
+            if K < 1:
+                die(f"bucket {ib + 1}: too few sampled nodes for the Gaussian fit")
+        bas = GBasis(s[0], s[0] + TWOPI, K, cfg["fit_r"], True) if circ else \
+            GBasis(s[klo], s[khi], K, cfg["fit_r"], False)
+        c, chi2 = bas.fit(xf, yf, sf)
+        if c is None:
+            die(f"bucket {ib + 1}: Gaussian fit failed")
+        ffit[rng], dfit[rng] = bas.eval(c, s[rng])
+        for b in range(nb1):
+            cj, _ = bas.fit(xf, Fj[b, used], sf)
+            ffit_j[b, rng], dfit_j[b, rng] = bas.eval(cj, s[rng])
+        rep.update(K=K, nbasis=bas.nb, chi2=chi2, dof=max(1, nfit - bas.nb - 1),
+                   reduced=reduced)
+    else:
+        if nfit <= (3 if circ else SPLINE_K):
+            die(f"bucket {ib + 1}: need more than {SPLINE_K} sampled nodes for the spline")
+        f, df = _spline(xf, yf, circ)
+        ffit[rng], dfit[rng] = f(s[rng]), df(s[rng])
+        for b in range(nb1):
+            f, df = _spline(xf, Fj[b, used], circ)
+            ffit_j[b, rng], dfit_j[b, rng] = f(s[rng]), df(s[rng])
+    var_df = (nb1 - 1) / nb1 * np.sum((dfit_j - dfit_j.mean(0)) ** 2, axis=0)
+    sig_df = np.sqrt(var_df)
+    in_rng = np.zeros(ns, dtype=bool)
+    in_rng[rng] = True
+    return dict(s=s, P=P, F=F, sig=sig, used=used, ffit=ffit, dfit=dfit, ffit_j=ffit_j,
+                dfit_j=dfit_j, sig_df=sig_df, var_df=var_df, in_rng=in_rng, neff=neff,
+                rep=rep)
+
+
+def write_bucket_files(folder: Path, cfg: dict, fb: dict) -> None:
+    with (folder / "Pu.dat").open("w") as fh:
+        fh.write("#  s1   P_h(s1)   F_h = -kT_ext ln P_h (kJ/mol)   sigma_F   used\n")
+        fh.write("#  P_h = integral of the reweighted n-D distribution over the other CVs;"
+                 " sigma_F: block jackknife (>= kT/sqrt(n_eff)); used: in the fit\n")
+        for i in range(fb["s"].size):
+            fh.write(f" {fb['s'][i]:.10g} {fb['P'][i]:.10g} {fb['F'][i]:.10g} "
+                     f"{fb['sig'][i]:.10g} {int(fb['used'][i])}\n")
+    with (folder / "gradients.dat").open("w") as fh:
+        fh.write(f"#  s1   F_fit   dF/ds1   sigma(dF/ds1)   in_fit_range   (FIT {cfg['fit']})\n")
+        for i in range(fb["s"].size):
+            fh.write(f" {fb['s'][i]:.6f} {fb['ffit'][i]:.6f} {fb['dfit'][i]:.6f} "
+                     f"{fb['sig_df'][i]:.6f} {int(fb['in_rng'][i])}\n")
+
+
+# =========================================================================== #
+#  Step 6: stitching -> F1d(s1) at T_ext
+# =========================================================================== #
+MODES_SPLINE = ("NOAVG", "AVG")
+MODES_GAUSS = ("NOAVG", "AVG", "EXACT", "HYBRID")
+
+
+class Stitcher:
+    """Mean forces / exact increments on the global lattice and the profiles."""
+
+    def __init__(self, cfg: dict, lay: Layout, fits: list):
+        n = lay.ngrid1
+        nb1 = cfg["blocks"]
+        self.lay, self.n, self.nb1 = lay, n, nb1
+        self.mask = np.zeros(n, dtype=bool)
+        self.nbk = np.zeros(n, dtype=int)
+        contrib = [[] for _ in range(n)]
+        for ib, fb in enumerate(fits):
+            for k in np.flatnonzero(fb["in_rng"]):
+                contrib[lay.win[ib]["gnode"][k]].append((ib, int(k)))
+        self.dfa = np.zeros(n)
+        self.dfa_j = np.zeros((nb1, n))
+        self.dfn = np.zeros(n)
+        self.dfn_j = np.zeros((nb1, n))
+        for ig in range(n):
+            cl = contrib[ig]
+            if not cl:
+                continue
+            self.mask[ig] = True
+            self.nbk[ig] = len(cl)
+            wsum = 0.0
+            for ib, k in cl:
+                fb = fits[ib]
+                df = fb["dfit"][k]
+                wk = 1.0 / max(fb["var_df"][k], 1.0e-12 * (1.0 + df * df))
+                wsum += wk
+                self.dfa[ig] += wk * df
+                self.dfa_j[:, ig] += wk * fb["dfit_j"][:, k]
+            self.dfa[ig] /= wsum
+            self.dfa_j[:, ig] /= wsum
+            # no averaging: the bucket whose window starts at this node
+            pick = cl[0]
+            for ib, k in cl:
+                upper_edge = (not lay.win[ib]["full"]) and k == lay.win[ib]["ns"] - 1
+                if not upper_edge:
+                    pick = (ib, k)
+                    break
+            ib, k = pick
+            self.dfn[ig] = fits[ib]["dfit"][k]
+            self.dfn_j[:, ig] = fits[ib]["dfit_j"][:, k]
+        # exact increments of the fits over interval (ig-1, ig)
+        self.inc_w = np.zeros(n)
+        self.inc = np.zeros(n)
+        self.inc_j = np.zeros((nb1, n))
+        for ib, fb in enumerate(fits):
+            win = lay.win[ib]
+            ks = np.flatnonzero(fb["in_rng"])
+            for k in ks:
+                if k > ks[0]:
+                    kp = k - 1
+                elif win["full"]:
+                    kp = win["ns"] - 1
+                else:
+                    continue
+                ig = win["gnode"][k]
+                dv = fb["ffit"][k] - fb["ffit"][kp]
+                dvj = fb["ffit_j"][:, k] - fb["ffit_j"][:, kp]
+                vj = (nb1 - 1) / nb1 * np.sum((dvj - dvj.mean()) ** 2)
+                wk = 1.0 / max(vj, 1.0e-12 * (1.0 + dv * dv))
+                self.inc_w[ig] += wk
+                self.inc[ig] += wk * dv
+                self.inc_j[:, ig] += wk * dvj
+        ok = self.inc_w > 0
+        self.inc[ok] /= self.inc_w[ok]
+        self.inc_j[:, ok] /= self.inc_w[ok]
+        if not self.mask.any():
+            die("no sampled node on the bucket CV")
+
+    def increments(self, mode: str, dfn, dfa, inc):
+        n, d1 = self.n, self.lay.d1
+        d = np.zeros(n)
+        nfb = 0
+        for i in range(n):
+            if i == 0 and not self.lay.glob_per:
+                continue
+            im = i - 1 if i > 0 else n - 1
+            if mode == "EXACT":
+                use_fit = True
+            elif mode == "HYBRID":
+                use_fit = self.nbk[im] < 2 and self.nbk[i] < 2
+            else:
+                use_fit = False
+            df = dfn if mode == "NOAVG" else dfa
+            if use_fit and self.inc_w[i] > 0:
+                d[i] = inc[i]
+            else:
+                d[i] = 0.5 * d1 * (df[im] + df[i])
+                if use_fit and self.mask[im] and self.mask[i]:
+                    nfb += 1
+        return d, nfb
+
+    def integrate(self, d):
+        d = d.copy()
+        resid = 0.0
+        if self.lay.glob_per:
+            resid = float(d.sum())
+            d -= resid / self.n
+        fe = np.zeros(self.n)
+        fe[1:] = np.cumsum(d[1:])
+        return fe, resid
+
+    def profile(self, mode: str) -> dict:
+        d, nfb = self.increments(mode, self.dfn, self.dfa, self.inc)
+        fe, resid = self.integrate(d)
+        fe -= fe[self.mask].min()
+        imin = int(np.flatnonzero(self.mask)[np.argmin(fe[self.mask])])
+        fj = np.zeros((self.nb1, self.n))
+        for b in range(self.nb1):
+            dj, _ = self.increments(mode, self.dfn_j[b], self.dfa_j[b], self.inc_j[b])
+            fj[b], _ = self.integrate(dj)
+            fj[b] -= fj[b, imin]
+        sg = np.sqrt((self.nb1 - 1) / self.nb1 * np.sum((fj - fj.mean(0)) ** 2, axis=0))
+        fe = np.where(self.mask, fe, np.nan)
+        sg = np.where(self.mask, sg, np.nan)
+        return dict(F=fe, sig=sg, Fj=fj, resid=resid, nfb=nfb, imin=imin)
+
+
+def _fmt(v: float, w: int = 18, p: int = 8) -> str:
+    return f"{'nan':>{w}}" if not np.isfinite(v) else f"{v:{w}.{p}f}"
+
+
+def write_profiles(cfg: dict, lay: Layout, st: Stitcher, prof: dict) -> None:
+    modes = MODES_GAUSS if cfg["fit"] == "GAUSS" else MODES_SPLINE
+    print(f" (Info) 1D profile F1d(s1) at T_ext = {cfg['t_ext']} K (FIT {cfg['fit']}); "
+          f"errors: {cfg['blocks']}-block jackknife, relative to the minimum")
+    if lay.glob_per:
+        print(" (Info) periodic loop residual (spread over the loop): " +
+              ", ".join(f"{m} {prof[m]['resid']:.4e}" for m in modes) + " kJ/mol")
+    for i in range(1, lay.ngrid1 - 1):
+        if not st.mask[i] and st.mask[:i].any() and st.mask[i + 1:].any():
+            print(f" WARNING: unsampled node s1 = {lay.s1[i]:.6f} between sampled ones: "
+                  "F across it is not determined (zero mean force used)")
+    if cfg["fit"] == "GAUSS" and prof["EXACT"]["nfb"] > 0:
+        print(f" WARNING: {prof['EXACT']['nfb']} interval(s) between sampled nodes are "
+              "covered by no fit: trapezoid of the mean forces used there (exact, hybrid)")
+    shared = np.flatnonzero(st.nbk >= 2)
+    print(f" (Info) nodes shared by two buckets: {shared.size}"
+          + (" at s1 = " + ", ".join(f"{lay.s1[i]:.4f}" for i in shared) if shared.size else ""))
+    dna = np.nanmax(np.abs(prof["NOAVG"]["F"] - prof["AVG"]["F"]))
+    print(f"        max |F_noavg - F_avg| = {dna:.4f} kJ/mol")
+    if cfg["fit"] == "GAUSS":
+        dxa = np.nanmax(np.abs(prof["EXACT"]["F"] - prof["AVG"]["F"]))
+        dxh = np.nanmax(np.abs(prof["EXACT"]["F"] - prof["HYBRID"]["F"]))
+        print(f"        max |F_exact - F_avg| = {dxa:.4f}, |F_exact - F_hybrid| = "
+              f"{dxh:.4f} kJ/mol")
+    print(f" (Info) STITCH {cfg['stitch']}: profile used for the n-D, T_phys and 2D outputs")
+    head = "".join(f"{('F_' + m.lower()):>16}{'+- sigma':>11}" for m in modes)
+    print(f" (Info) Free-energy profile (kJ/mol):{head}")
+    for i in range(lay.ngrid1):
+        if st.mask[i]:
+            vals = "".join(f"{prof[m]['F'][i]:16.6f}{prof[m]['sig'][i]:11.4f}" for m in modes)
+            tagx = "   (shared)" if st.nbk[i] >= 2 else ""
+            print(f"   bin {i + 1:6d}   s = {lay.s1[i]:12.6f}{vals}{tagx}")
+        else:
+            print(f"   bin {i + 1:6d}   s = {lay.s1[i]:12.6f}   (no data)")
+
+    def row(i, s):
+        out = f" {s:14.6f}"
+        for m in modes[:2]:
+            out += f"   {_fmt(prof[m]['F'][i])}   {_fmt(prof[m]['sig'][i], 14)}"
+        out += f"   {int(st.mask[i])}"
+        for m in modes[2:]:
+            out += f"   {_fmt(prof[m]['F'][i])}   {_fmt(prof[m]['sig'][i], 14)}"
+        return out + "\n"
 
     with (Path.cwd() / "fes_along_bucket.dat").open("w") as fh:
-        for ibin in range(ngrid1 - 1):
-            fh.write(f" {s1_grid[ibin]:.10g}   {fes1[ibin]:.10g}\n")
-    print(" (Info) Free energy profile along bucket CV -> fes_along_bucket.dat")
+        cols = "s1   F_noavg   sigma   F_avg   sigma   mask"
+        if cfg["fit"] == "GAUSS":
+            cols += "   F_exact   sigma   F_hybrid   sigma"
+        fh.write(f"# {cols}\n")
+        fh.write(f"# F1d(s1) at T_ext = {cfg['t_ext']} K (kJ/mol, min = 0), FIT {cfg['fit']}. "
+                 "F_noavg: trapezoid, at a node shared by two buckets the mean force of the "
+                 "bucket starting there; F_avg: trapezoid, inverse-variance averaged mean "
+                 "force at shared nodes")
+        if cfg["fit"] == "GAUSS":
+            fh.write("; F_exact: exact integral of the Gaussian fits; F_hybrid: exact, "
+                     "F_avg rule on the intervals next to shared nodes")
+        fh.write("\n# sigma: block jackknife relative to the minimum; mask 0: no data "
+                 f"(F = nan); STITCH {cfg['stitch']} used for the n-D/T_phys/2D outputs\n")
+        for i in range(lay.ngrid1):
+            fh.write(row(i, lay.s1[i]))
+        if lay.glob_per:
+            fh.write(row(0, lay.gmax1))
+    print(" (Info) Free-energy profiles along the bucket CV -> fes_along_bucket.dat")
 
-    if not print_2d:
-        print(" Exiting without computing 2D free energy surface....")
-        return 0
 
-    print(" Computing 2D free energy surface....")
+# =========================================================================== #
+#  Step 7: n-D free energy, T_phys projection, 2D surfaces
+# =========================================================================== #
+def _lse(v: np.ndarray) -> float:
+    if v.size == 0:
+        return LNONE
+    mx = float(v.max())
+    return mx + math.log(float(np.sum(np.exp(v - mx))))
 
-    # ----- 2D: F(bucket CV, CV2) by WT-MetaD reweighting --------------------- #
-    icol_b = icv_bucket
-    icol_2 = icv2
-    prob = np.zeros((ngrid1, ngrid2))
-    norm = np.zeros(ngrid1)
 
-    for ib in range(nbucket):
-        folder = root / bucket_folder[ib]
-        colvar = load_table(folder / "COLVAR", f"COLVAR (bucket {ib + 1})",
-                            min_cols=ncv + 1)
-        ct = load_table(folder / "ct.dat", f"ct.dat (bucket {ib + 1})", min_cols=2)[:, 1]
-        vbias = load_table(folder / "vbias.dat", f"vbias.dat (bucket {ib + 1})",
-                           min_cols=2)[:, 1]
+def _group_lse(v: np.ndarray, g: np.ndarray, ng: int) -> np.ndarray:
+    out = np.full(ng, LNONE)
+    if v.size == 0:
+        return out
+    mx = np.full(ng, -np.inf)
+    np.maximum.at(mx, g, v)
+    sm = np.bincount(g, weights=np.exp(v - mx[g]), minlength=ng)
+    ok = sm > 0
+    out[ok] = mx[ok] + np.log(sm[ok])
+    return out
 
-        md_steps = colvar.shape[0]
-        mtd_steps = ct.shape[0]
-        if vbias.shape[0] != md_steps:
-            sys.exit(f"!!ERROR: md_steps mismatch in bucket {ib + 1}: "
-                     f"vbias.dat has {vbias.shape[0]}, COLVAR has {md_steps}")
 
-        tmax_eff = md_steps if t_max[ib] < 0 else t_max[ib]
-        i_md = np.arange(1, md_steps + 1)
-        cv1 = colvar[:, icol_b]
-        cv2 = colvar[:, icol_2]
+def _merged(lay: Layout, tu: np.ndarray, fac: dict, keep: int | None):
+    """Merged-bin index and size of the other-CV bins tu (fac per CV; keep = group CV)."""
+    m = np.zeros(tu.size, dtype=np.int64)
+    wcnt = np.ones(tu.size)
+    strm = 1
+    grp = np.zeros(tu.size, dtype=np.int64)
+    for a in lay.others:
+        j = (tu // a.stride) % a.n
+        f = fac.get(a.cv, 1)
+        jm = j // f
+        nm = (a.n + f - 1) // f
+        m += jm * strm
+        wcnt *= np.minimum(f, a.n - jm * f)
+        if keep is not None and a.cv == keep:
+            grp = jm
+        strm *= nm
+    return m, wcnt, grp
 
-        ibin = (_nint((cv1 - gridmin1) / dgrid1) + 1).astype(int)
-        jbin = (_nint((cv2 - gridmin2) / dgrid2) + 1).astype(int)
 
-        ok_ibin = (ibin >= 1) & (ibin <= ngrid1 - 1)
-        ok_jbin = (jbin >= 1) & (jbin <= ngrid2 - 1)
-        ok_bucket = (cv1 > gridmin[ib, icvb]) & (cv1 <= gridmax[ib, icvb])
-        ok_time = (i_md >= t_min[ib]) & (i_md <= tmax_eff)
-        mask = ok_ibin & ok_jbin & ok_bucket & ok_time
+def _merged_lse(lay, alpha, tu, p, fac, keep, ng):
+    """ln sum over merged bins of (pm/(w dV))^alpha (w dV), per group of CV keep."""
+    m, wcnt, grp = _merged(lay, tu, fac, keep)
+    mu, inv = np.unique(m, return_inverse=True)
+    pm = np.bincount(inv, weights=p)
+    wm = np.zeros(mu.size)
+    wm[inv] = wcnt
+    gm = np.zeros(mu.size, dtype=np.int64)
+    gm[inv] = grp
+    v = alpha * np.log(pm / (wm * lay.dvol)) + np.log(wm * lay.dvol)
+    return _group_lse(v, gm, ng)
 
-        i_mtd = (i_md * w_cv[ib]) // w_hill[ib]
-#bug
-#        bad = mask & ~((i_mtd >= 1) & (i_mtd <= mtd_steps - 1))
-#        if np.any(bad):
-#            sys.exit("!!ERROR in i_mtd computation - something is wrong! check inputs "
-#                     f"(bucket {ib + 1})")
 
-        if np.any(mask):
-            sel = np.where(mask)[0]
-            weight = np.exp((vbias[sel] - ct[i_mtd[sel] - 1]) / kt)
-            np.add.at(prob, (ibin[sel] - 1, jbin[sel] - 1), weight)
-            np.add.at(norm, ibin[sel] - 1, weight)
+def nd_outputs(cfg: dict, lay: Layout, hists: list, tots: list, st: Stitcher,
+               prof: dict) -> None:
+    t0 = time.time()
+    n = lay.ngrid1
+    nt, nbn = lay.nt, cfg["ndblocks"]
+    alpha = cfg["t_ext"] / cfg["t_phys"]
+    kte, ktp = KB * cfg["t_ext"], KB * cfg["t_phys"]
+    prim = prof[cfg["stitch"]]["F"]
+    c2list = cfg["print2d"]
+    fac2 = {a.cv: 2 for a in lay.others}
+    fac4 = {a.cv: 4 for a in lay.others}
 
-    print(" (Info) probability is computed.")
+    nodes_of = [[] for _ in range(n)]
+    for ib in range(len(hists)):
+        for k, ig in enumerate(lay.win[ib]["gnode"]):
+            nodes_of[ig].append((ib, k))
 
-    with np.errstate(divide="ignore", invalid="ignore"):
-        inv_norm = 1.0 / (norm * dgrid1 * dgrid2)
-    inv_norm[~np.isfinite(inv_norm)] = 0.0
+    L = np.full(n, np.nan)
+    Lj = np.full((nbn, n), np.nan)
+    Lf = np.full((2, n), np.nan)
+    have = np.zeros(n, dtype=bool)
+    pe2 = {c: np.zeros((n, lay.other(c - 1).n)) for c in c2list}
+    lg2 = {c: np.full((n, lay.other(c - 1).n), LNONE) for c in c2list}
+    lg2c = {c: np.full((n, lay.other(c - 1).n), LNONE) for c in c2list}
+    fmin = np.inf
 
-    s2_grid = gridmin2 + np.arange(ngrid2) * dgrid2
-    with (Path.cwd() / "free_energy_2D.dat").open("w") as fh:
-        for ibin in range(ngrid1):
-            for jbin in range(ngrid2):
-                p_cond = prob[ibin, jbin] * inv_norm[ibin]
-                fe = -kt * np.log(max(p_cond, MIN_PROB)) + fes1[ibin]
-                fh.write(f"{s1_grid[ibin]:16.8E}{s2_grid[jbin]:16.8E}"
-                         f"{fe:16.8E}{p_cond:16.8E}\n")
-            # one blank line after each inner (jbin) block (gnuplot-friendly).
-            fh.write("\n")
+    fname = Path.cwd() / "free_energy_nD.bin"
+    hdr = 56 + 32 * lay.ncv
 
-    print(" (Info) Free-energy and unbiased distribution -> free_energy_2D.dat (kJ/mol)")
-    return 0
+    def header(fh, fminv):
+        fh.seek(0)
+        fh.write(b"BRNDF001")
+        fh.write(struct.pack("<4i3d", 1, lay.ncv, lay.icvb + 1, 0, cfg["t_ext"],
+                             cfg["t_phys"], fminv))
+        for a in lay.others:
+            fh.write(struct.pack("<4i2d", a.cv + 1, a.n, int(a.circ), 0, a.gmin, a.d))
+        fh.write(struct.pack("<4i2d", lay.icvb + 1, n, int(lay.glob_per), 0,
+                             lay.gmin1, lay.d1))
+        fh.write(struct.pack("<q", nt * n))
+
+    with open(fname, "wb") as fh:
+        header(fh, 0.0)
+        assert fh.tell() == hdr
+        for ig in range(n):
+            row = np.full(nt, np.nan)
+            pieces = []
+            if st.mask[ig]:
+                for ib, k in nodes_of[ig]:
+                    bidx, t, w = hists[ib].node(k)
+                    wall = float(tots[ib]["marg"][:, k].sum())
+                    nin = float(w.sum())
+                    if wall <= 0.0 or nin <= 0.0:
+                        continue
+                    neff = wall ** 2 / float(tots[ib]["w2"][k])
+                    pieces.append((bidx, t, w, wall, nin, neff))
+            if pieces:
+                have[ig] = True
+                a = np.array([pc[5] for pc in pieces])
+                a /= a.sum()
+                tu, inv = np.unique(np.concatenate([pc[1] for pc in pieces]),
+                                    return_inverse=True)
+                nu = tu.size
+                p = np.zeros(nu)
+                pj = np.zeros((nbn, nu))
+                off = 0
+                for ah, (bidx, t, w, wall, nin, _) in zip(a, pieces):
+                    iv = inv[off:off + t.size]
+                    off += t.size
+                    tot_u = np.bincount(iv, weights=w, minlength=nu)
+                    p += ah * tot_u / wall
+                    cnt = np.bincount(bidx * nu + iv, weights=w,
+                                      minlength=nbn * nu).reshape(nbn, nu)
+                    scl = wall / nin
+                    den = (nin - cnt.sum(axis=1)) * scl
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        pj += ah * (tot_u[None, :] - cnt) / den[:, None]
+                dF = -kte * np.log(p / lay.dvol)
+                row[tu] = prim[ig] + dF
+                fmin = min(fmin, float(np.min(row[tu])))
+                L[ig] = _lse(alpha * np.log(p / lay.dvol)) + math.log(lay.dvol)
+                if nbn >= 2:
+                    for b in range(nbn):
+                        okb = pj[b] > 0
+                        L_b = _lse(alpha * np.log(pj[b, okb] / lay.dvol)) + math.log(lay.dvol)
+                        Lj[b, ig] = L_b if np.all(np.isfinite(pj[b])) else np.nan
+                Lf[0, ig] = _merged_lse(lay, alpha, tu, p, fac2, None, 1)[0]
+                Lf[1, ig] = _merged_lse(lay, alpha, tu, p, fac4, None, 1)[0]
+                for c in c2list:
+                    ax = lay.other(c - 1)
+                    jc = (tu // ax.stride) % ax.n
+                    pe2[c][ig] = np.bincount(jc, weights=p, minlength=ax.n)
+                    v = alpha * np.log(p / lay.dvol) + math.log(lay.dvol)
+                    lg2[c][ig] = _group_lse(v, jc, ax.n)
+                    fc = dict(fac2)
+                    fc[c - 1] = 1
+                    lg2c[c][ig] = _merged_lse(lay, alpha, tu, p, fc, c - 1, ax.n)
+            row.tofile(fh)
+        header(fh, fmin if np.isfinite(fmin) else 0.0)
+    print(f" (Info) n-D free energy F(s1,...) -> {fname.name} ({n} x {nt} values, float64; "
+          f"format: FORMAT_nD.md)  ({time.time() - t0:.2f} s)")
+    print(f"        min F over the bins with data = {fmin:.6f} kJ/mol (in the header; "
+          f"F = F1d[STITCH {cfg['stitch']}] + Delta F)")
+
+    # ---- T_phys projection of each F1d profile --------------------------------- #
+    cols = ["NOAVG", "AVG"] + ([cfg["stitch"]] if cfg["stitch"] in ("EXACT", "HYBRID") else [])
+    ok = st.mask & have
+    if not ok.any():
+        print(" WARNING: no node with n-D data: T_phys projection not written")
+        return
+    res = {}
+    for m in cols:
+        fp = np.where(ok, prof[m]["F"] - ktp * L, np.nan)
+        fp -= np.nanmin(fp)
+        iref = int(np.nanargmin(fp))
+        d1 = prof[m]["Fj"] - prof[m]["Fj"][:, [iref]]
+        nb1 = d1.shape[0]
+        var = (nb1 - 1) / nb1 * np.sum((d1 - d1.mean(0)) ** 2, axis=0)
+        if nbn >= 2:
+            d2 = -ktp * (Lj - Lj[:, [iref]])
+            var = var + (nbn - 1) / nbn * np.sum((d2 - d2.mean(0)) ** 2, axis=0)
+        res[m] = (fp, np.where(ok, np.sqrt(var), np.nan), iref)
+    fpp, sgp, iref = res[cfg["stitch"]] if cfg["stitch"] in res else res["AVG"]
+    fc = np.full((2, n), np.nan)
+    for lev in range(2):
+        fc[lev] = np.where(ok, prof[cfg["stitch"]]["F"] - ktp * Lf[lev], np.nan)
+        fc[lev] -= fc[lev, iref]
+    with (Path.cwd() / "fes_along_bucket_phys.dat").open("w") as fh:
+        head = "s1   Fphys_noavg   sigma   Fphys_avg   sigma   mask"
+        if len(cols) > 2:
+            head += f"   Fphys_{cols[2].lower()}   sigma"
+        fh.write(f"# {head}   Fphys(2x)   Fphys(4x)\n")
+        fh.write(f"# F_phys(s1) = -kT_phys ln int exp(-F(s1,s_r)/kT_phys) ds_r at T_phys = "
+                 f"{cfg['t_phys']} K (kJ/mol, min = 0), F(s1,s_r) built on each F1d of "
+                 "fes_along_bucket.dat\n")
+        fh.write("# sigma: jackknife of F1d (BLOCKS) and of the conditional term (NDBLOCKS) in "
+                 f"quadrature; Fphys(2x), (4x): STITCH {cfg['stitch']} profile with the other "
+                 "CVs' bins merged 2 and 4 at a time (grid check)\n")
+
+        def prow(i, s):
+            out = f" {s:14.6f}"
+            for m in cols[:2]:
+                out += f"   {_fmt(res[m][0][i])}   {_fmt(res[m][1][i], 14)}"
+            out += f"   {int(ok[i])}"
+            for m in cols[2:]:
+                out += f"   {_fmt(res[m][0][i])}   {_fmt(res[m][1][i], 14)}"
+            return out + f"   {_fmt(fc[0][i])}   {_fmt(fc[1][i])}\n"
+        for i in range(n):
+            fh.write(prow(i, lay.s1[i]))
+        if lay.glob_per:
+            fh.write(prow(0, lay.gmax1))
+    print(f" (Info) projection at T_phys = {cfg['t_phys']} K -> fes_along_bucket_phys.dat")
+    print(" (Info) grid-sensitivity check of F_phys (other CVs' bins merged):")
+    for lev, lab in ((0, "2x"), (1, "4x")):
+        sel = ok & (np.arange(n) != iref) & (sgp > 0)
+        z = (fc[lev][sel] - fpp[sel]) / sgp[sel]
+        rz = float(np.sqrt(np.mean(z ** 2))) if z.size else 0.0
+        fr = 100.0 * float(np.mean(np.abs(z) > 1.0)) if z.size else 0.0
+        print(f"        {lab} coarser: RMS(dF/sigma) = {rz:8.2f},  {fr:5.1f}% of the nodes "
+              "differ by more than sigma")
+        if lev == 0 and rz > 1.0:
+            print(" WARNING: F_phys changes by more than its error when the other CVs' bins "
+                  "are merged 2x: the projection depends on the grid (sparse n-D histogram "
+                  "or too coarse bins). Compare the Fphys(2x)/(4x) columns.")
+    for i in np.flatnonzero(ok):
+        vals = "".join(f"   F_{m.lower()} = {res[m][0][i]:12.6f} +- {res[m][1][i]:9.4f}"
+                       for m in cols)
+        print(f"   bin {i + 1:6d}   s = {lay.s1[i]:12.6f}{vals}")
+
+    # ---- 2D surfaces ------------------------------------------------------------- #
+    for c in c2list:
+        ax = lay.other(c - 1)
+        n2 = ax.n
+        nout2 = n2 + 1 if ax.circ else n2
+        fe, fp = {}, {}
+        for m in cols:
+            F1 = prof[m]["F"]
+            e = np.full((n, n2), np.nan)
+            q = np.full((n, n2), np.nan)
+            for i in np.flatnonzero(ok):
+                pp = pe2[c][i]
+                e[i, pp > 0] = F1[i] - kte * np.log(pp[pp > 0])
+                lg = lg2[c][i]
+                q[i, lg > 0.1 * LNONE] = F1[i] - ktp * lg[lg > 0.1 * LNONE]
+            fe[m] = e - np.nanmin(e)
+            fp[m] = q - np.nanmin(q)
+        q2 = np.full((n, n2), np.nan)
+        F1 = prof[cfg["stitch"]]["F"]
+        for i in np.flatnonzero(ok):
+            lg = lg2c[c][i]
+            q2[i, lg > 0.1 * LNONE] = F1[i] - ktp * lg[lg > 0.1 * LNONE]
+        fps = fp[cfg["stitch"]] if cfg["stitch"] in fp else fp["AVG"]
+        qraw = np.full((n, n2), np.nan)
+        for i in np.flatnonzero(ok):
+            lg = lg2[c][i]
+            qraw[i, lg > 0.1 * LNONE] = F1[i] - ktp * lg[lg > 0.1 * LNONE]
+        imn = np.unravel_index(np.nanargmin(qraw), qraw.shape)
+        q2 = q2 - q2[imn]
+        sel = np.isfinite(fps) & np.isfinite(q2) & (fps < 10.0 * ktp)
+        rms = float(np.sqrt(np.mean((q2[sel] - fps[sel]) ** 2))) if sel.any() else 0.0
+        f1n, f2n = f"free_energy_2D_cv{c}.dat", f"free_energy_2D_phys_cv{c}.dat"
+        names = "   ".join(f"F_{m.lower()}" for m in cols)
+        with open(f1n, "w") as h1, open(f2n, "w") as h2:
+            h1.write(f"# s{lay.icvb + 1}   s{c}   {names}   P(s{c}|s1)\n")
+            h1.write(f"# F(s1,s{c}) = F1d(s1) - kT_ext ln P(s{c}|s1) at T_ext = {cfg['t_ext']} K "
+                     "(kJ/mol, min 0, nan: no data), one column per F1d of "
+                     "fes_along_bucket.dat; P: bin probability\n")
+            h2.write(f"# s{lay.icvb + 1}   s{c}   {names}   F_phys(2x)\n")
+            h2.write(f"# F_phys(s1,s{c}) at T_phys = {cfg['t_phys']} K: the other CVs integrated "
+                     "out at T_phys (kJ/mol, min 0, nan: no data); F_phys(2x): STITCH "
+                     f"{cfg['stitch']} with the other CVs' bins merged 2 at a time\n")
+            for i1 in range(n + (1 if lay.glob_per else 0)):
+                i = i1 % n
+                s = lay.gmin1 + i1 * lay.d1
+                for j in range(nout2):
+                    jj = j % n2
+                    s2 = ax.gmin + j * ax.d
+                    h1.write(f"{s:16.8E}{s2:16.8E}"
+                             + "".join(f"{fe[m][i, jj]:16.8E}" for m in cols)
+                             + f"{pe2[c][i, jj]:16.8E}\n")
+                    h2.write(f"{s:16.8E}{s2:16.8E}"
+                             + "".join(f"{fp[m][i, jj]:16.8E}" for m in cols)
+                             + f"{q2[i, jj]:16.8E}\n")
+                h1.write("\n")
+                h2.write("\n")
+        print(f" (Info) 2D surfaces with CV {c} -> {f1n} (T_ext), {f2n} (T_phys)")
+        print(f"        T_phys grid check: RMS(F(2x) - F) = {rms:.3f} kJ/mol over the points "
+              "with F_phys < 10 kT_phys")
 
 
 # =========================================================================== #
@@ -1118,7 +1779,7 @@ def _parse_args(argv):
     parser.add_argument("--root", default=".",
                         help="base directory the bucket folders are under (default: cwd)")
     parser.add_argument("--nranks", type=int, default=1,
-                        help="MPI ranks for the vbias step (default: 1)")
+                        help="MPI ranks (or processes) for vbias and the histogram (default: 1)")
     parser.add_argument("--threads", type=int, default=1,
                         help="threads per rank for vbias (default: 1)")
     parser.add_argument("--backend", choices=["numpy", "numba"], default="numpy",
@@ -1126,43 +1787,99 @@ def _parse_args(argv):
     parser.add_argument("--force", action="store_true",
                         help="recompute ct.dat / vbias.dat even if they already exist")
     parser.add_argument("--no-reweight", action="store_true",
-                        help="stop after per-bucket ct/vbias/gradients (skip stitching)")
-    parser.add_argument("-v", "--verbose", action="store_true",
-                        help="verbose output from the final reweight step")
-    # Hidden self re-exec mode for the parallel vbias step (launched via mpirun).
+                        help="stop after the per-bucket files (skip the stitching)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="verbose output")
+    # Hidden self re-exec modes for the parallel steps (launched via mpirun).
     parser.add_argument("--vbias-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--bucket-index", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--hist-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--spec", default=None, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
+
+
+def _print_bucket_report(ib: int, cfg: dict, lay: Layout, tot: dict, fb: dict,
+                         h: BucketHist) -> None:
+    ns = lay.win[ib]["ns"]
+    nfr = int(tot["nfr"].sum())
+    nout = int(tot["nout"].sum())
+    print(f"    histogram: frames {tot['t_min']}..{tot['t_max']}, {nfr} inside the window "
+          f"({ns} nodes), {tot['how']}, {tot['time']:.2f} s")
+    if lay.ncv > 1:
+        print(f"    n-D histogram: {lay.ncv} CVs, {ns} x {lay.nt} bins x {cfg['ndblocks']} blocks, "
+              f"{tot['nent']} non-empty, {'disk' if h.on_disk else 'memory'} mode"
+              f" ({len(h.groups)} slab group(s))")
+        if nout > 0:
+            wfr = float(tot["wout"].sum()) / float(tot["marg"].sum())
+            print(f"    {nout} frames ({100.0 * nout / max(1, nfr):.3f}%, weight "
+                  f"{100.0 * wfr:.3f}%) are outside the grids of the other CVs: in P_h(s1), "
+                  "not in the n-D histogram")
+            if nout > 1.0e-3 * nfr:
+                print(f" WARNING: bucket {ib + 1}: more than 0.1% of the frames are outside the "
+                      "grids of the other CVs; the n-D, 2D and T_phys outputs miss them: widen "
+                      "those grids")
+    rep = fb["rep"]
+    s = fb["s"]
+    print(f"    fit range [{s[rep['klo']]:.4f}, {s[rep['khi']]:.4f}], {rep['nfit']} nodes used "
+          f"({ns - rep['nfit']} left out: empty in some time block)")
+    if rep["klo"] > 0 or rep["khi"] < ns - 1:
+        print(f"    {ns - (rep['khi'] - rep['klo'] + 1)} window node(s) outside the sampled "
+              "range: mask = 0, no mean force")
+    if cfg["fit"] == "GAUSS":
+        cd = rep["chi2"] / rep["dof"]
+        print(f"    Gaussian fit: K = {rep['K']} ({rep['nbasis']} functions), r = "
+              f"{cfg['fit_r']}; chi2/dof = {cd:.3f}")
+        if rep["reduced"]:
+            print(" WARNING: K reduced: not enough sampled nodes in this window")
+        if cd > 3.0:
+            print(f" WARNING: bucket {ib + 1}: chi2/dof > 3, the Gaussian fit does not follow "
+                  "F_h within its errors (FIT GAUSS K r)")
+    else:
+        print(f"    spline fit: interpolating, order {SPLINE_K if not lay.win[ib]['full'] else 3}")
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
 
-    # Hidden worker mode: one MPI rank computing a single bucket's vbias.dat.
     if args.vbias_worker:
         return vbias_worker(args)
+    if args.hist_worker:
+        return hist_worker_mpi(args)
 
     inp_path = Path(args.input)
     if not inp_path.is_file():
-        sys.exit(f"!!ERROR: control file not found: {inp_path}")
+        die(f"control file not found: {inp_path}")
     root = Path(args.root)
 
     cfg = parse_bucketsampling(inp_path.read_text())
+    lay = Layout(cfg)
     print("=" * 70)
-    print(f"bucket_reweight: {cfg['nbucket']} buckets, ncv={cfg['ncv']}, "
-          f"bucket CV={cfg['icv_bucket']}")
+    print(f"bucket_reweight (Py-BucketSampling version {VERSION}): {cfg['nbucket']} buckets, "
+          f"ncv={cfg['ncv']}, bucket CV={cfg['icv_bucket']}")
     print(f"  T_phys={cfg['t_phys']}  T_ext={cfg['t_ext']}  bias_fact={cfg['bias_fact']}")
     print(f"  iwrap={cfg['iwrap']}  icv_metad={cfg['icv_metad']}")
+    fit_txt = cfg["fit"]
+    if cfg["fit"] == "GAUSS":
+        fit_txt += f" K={cfg['fit_k'] or 'default (sampled nodes/2)'} r={cfg['fit_r']}"
+    print(f"  FIT {fit_txt}   STITCH {cfg['stitch']}   BLOCKS {cfg['blocks']}   "
+          f"NDBLOCKS {cfg['ndblocks']}")
+    print(f"  bucket CV lattice: {lay.ngrid1} nodes, s1 = {lay.gmin1:.6g} .. "
+          f"{lay.s1[-1]:.6g}, d = {lay.d1:.6g}"
+          + ("  (full 2*pi circle)" if lay.glob_per else ""))
+    for a in lay.others:
+        print(f"  CV {a.cv + 1} grid: {a.n} nodes from {a.gmin:.6g}, d = {a.d:.6g}"
+              + ("  (full 2*pi circle)" if a.circ else ""))
+    if cfg["print2d"]:
+        print(f"  PRINT2D: CV(s) {cfg['print2d']}")
+    if cfg["print2d_note"]:
+        print(f"  (Note) {cfg['print2d_note']}")
 
-    # Is true MPI available for the parallel vbias step?  (Driver never imports
-    # mpi4py itself; it only checks availability before spawning mpirun.)
     have_mpi4py = importlib.util.find_spec("mpi4py") is not None
     have_mpirun = shutil.which("mpirun") is not None
     use_mpi = args.nranks > 1 and have_mpi4py and have_mpirun
     if args.nranks > 1 and not use_mpi:
         print(f"  [warn] --nranks {args.nranks} requested but "
-              f"{'mpi4py' if not have_mpi4py else 'mpirun'} unavailable -> "
-              f"running vbias as a single threaded process.")
+              f"{'mpi4py' if not have_mpi4py else 'mpirun'} unavailable -> vbias as a single "
+              f"process; the histogram uses {args.nranks} local processes.")
 
     env = os.environ.copy()
     for var in ("OMP_NUM_THREADS", "NUMBA_NUM_THREADS",
@@ -1170,49 +1887,76 @@ def main(argv: list[str] | None = None) -> int:
         env[var] = str(args.threads)
     env.setdefault("TMPDIR", env.get("MPI_TMPDIR", "/tmp"))
 
+    scratch_base = Path(cfg["scratch"]) if cfg["scratch"] else root
+    scratch = scratch_base / f"bucket_scratch_{os.getpid()}"
+    scratch.mkdir(parents=True, exist_ok=True)
+    budget = _require_budget(cfg, max(1, args.nranks))
+    budget_left = [budget, budget]          # [kept in RAM, per-merge]
+    print(f"  memory budget for the histograms: {_format_bytes(budget)}"
+          f"{' (MEMLIMIT)' if cfg['memlimit'] > 0 else ''}; scratch: {scratch}")
+
     t0 = time.time()
-    for ib, bucket in enumerate(cfg["buckets"], start=1):
-        folder = root / bucket["folder"]
+    hists, tots, fits = [], [], []
+    try:
+        for ib, bucket in enumerate(cfg["buckets"], start=1):
+            folder = root / bucket["folder"]
+            print("-" * 70)
+            print(f"[bucket {ib}/{cfg['nbucket']}] {folder}")
+            if not folder.is_dir():
+                die(f"bucket folder not found: {folder}")
+            for req in ("COLVAR", "HILLS"):
+                if not (folder / req).is_file():
+                    die(f"missing {req} in {folder}")
+
+            md_steps = count_lines(folder / "COLVAR")
+            mtd_steps = count_lines(folder / "HILLS")
+
+            # Step 1: c(t)  (reuse existing ct.dat unless --force).
+            if (folder / "ct.dat").is_file() and not args.force:
+                print("    ct.dat   : FOUND existing file -> REUSED (not recomputed)")
+            else:
+                run_ct_factor(folder, cfg, bucket, md_steps, mtd_steps)
+
+            # Step 2: vbias  (reuse existing vbias.dat unless --force).
+            if (folder / "vbias.dat").is_file() and not args.force:
+                print("    vbias.dat: FOUND existing file -> REUSED (not recomputed)")
+            else:
+                run_vbias(folder, cfg, bucket, inp_path, root, ib - 1, md_steps,
+                          args.nranks, args.threads, args.backend, use_mpi, env)
+
+            # Steps 3-5: n-D histogram, marginal, fit.
+            h, tot = build_histogram(ib - 1, cfg, lay, folder, md_steps, mtd_steps, scratch,
+                                     max(1, args.nranks), use_mpi, env, budget_left)
+            fb = fit_bucket(ib - 1, cfg, lay, tot)
+            write_bucket_files(folder, cfg, fb)
+            _print_bucket_report(ib - 1, cfg, lay, tot, fb, h)
+            print("    Pu.dat + gradients.dat written")
+            hists.append(h)
+            tots.append(tot)
+            fits.append(fb)
+
         print("-" * 70)
-        print(f"[bucket {ib}/{cfg['nbucket']}] {folder}")
-        if not folder.is_dir():
-            sys.exit(f"!!ERROR: bucket folder not found: {folder}")
-        for req in ("COLVAR", "HILLS"):
-            if not (folder / req).is_file():
-                sys.exit(f"!!ERROR: missing {req} in {folder}")
+        print(f"All per-bucket calculations done in {time.time() - t0:.1f}s")
+        if args.no_reweight:
+            print("Skipping the stitching (per --no-reweight).")
+            return 0
 
-        md_steps = count_lines(folder / "COLVAR")
-        mtd_steps = count_lines(folder / "HILLS")
-
-        # Step 1: c(t)  (reuse existing ct.dat unless --force).
-        if (folder / "ct.dat").is_file() and not args.force:
-            print("    ct.dat   : FOUND existing file -> REUSED (not recomputed)")
-        else:
-            run_ct_factor(folder, cfg, bucket, md_steps, mtd_steps)
-
-        # Step 2: vbias  (reuse existing vbias.dat unless --force).
-        if (folder / "vbias.dat").is_file() and not args.force:
-            print("    vbias.dat: FOUND existing file -> REUSED (not recomputed)")
-        else:
-            run_vbias(folder, cfg, bucket, inp_path, root, ib - 1, md_steps,
-                      args.nranks, args.threads, args.backend, use_mpi, env)
-
-        # Step 3: probability + gradients (always rebuilt from ct/vbias).
-        run_probability(folder, cfg, bucket, md_steps, mtd_steps)
-
-    print("-" * 70)
-    print(f"All per-bucket calculations done in {time.time() - t0:.1f}s")
-
-    if args.no_reweight:
-        print("Skipping final reweight (per --no-reweight).")
-        return 0
-
-    print("=" * 70)
-    print("Running final mean-force integration ...")
-    rc = run_reweight(inp_path, root, args.verbose)
+        print("=" * 70)
+        print("Stitching the buckets ...")
+        st = Stitcher(cfg, lay, fits)
+        modes = MODES_GAUSS if cfg["fit"] == "GAUSS" else MODES_SPLINE
+        prof = {m: st.profile(m) for m in modes}
+        write_profiles(cfg, lay, st, prof)
+        if lay.ncv > 1:
+            print("=" * 70)
+            nd_outputs(cfg, lay, hists, tots, st, prof)
+        elif cfg["print2d"]:
+            print(" Warning! PRINT2D needs ncv > 1")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     print("=" * 70)
     print("Pipeline complete.")
-    return rc
+    return 0
 
 
 if __name__ == "__main__":

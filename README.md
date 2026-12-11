@@ -1,43 +1,61 @@
-# bucket_reweight.py - User Manual
+# bucket_reweight.py - User Manual (Py-BucketSampling, Version 2.0)
 
 A single, self-contained Python program that reconstructs free-energy surfaces
 from **bucket (window) sampling with well-tempered metadynamics (WT-MetaD)**.
 
 It reads **one** control file (`bucketsampling.inp`), runs the complete
 per-bucket reweighting pipeline inside each bucket folder, and stitches the
-buckets together into a 1D (and optionally 2D) free-energy surface. The program
-works for any dimensions, and for selected set of CVs along which WT-MetaD is
-applied. Note, as per the original protocol of the bucket sampling, WT-MetaD
-is expected along the bucket-CV.
+buckets together into a 1D free-energy profile. When there are several CVs, it
+also writes the n-D free-energy surface, its projection at the physical
+temperature, and 2D surfaces. It works for any number of CVs and for any set of
+CVs carrying the WT-MetaD bias. Following the original bucket-sampling protocol,
+WT-MetaD is expected along the bucket CV.
 
-See Ref https://doi.org/10.1021/acs.jctc.4c00776 for details. 
+See Ref https://doi.org/10.1021/acs.jctc.4c00776 for details.
 
-Note that this code is an experimental one, differs from the ones used in the above publication for making the entire postprocessing pipeline simple to execute. The code has only been tested for a few examples. Thus you may use the code with caution. If you find any bugs, report it to nnair@iitk.ac.in (Nisanth N. Nair, IIT Kanpur). 
+Note that this code is an experimental one, differs from the ones used in the above publication for making the entire postprocessing pipeline simple to execute. The code has only been tested for a few examples. Thus you may use the code with caution. If you find any bugs, report it to nnair@iitk.ac.in (Nisanth N. Nair, IIT Kanpur).
+
+**New in version 2.0** (details in `CHANGES.md`):
+- **`FIT GAUSS`:** a Gaussian least-squares fit of each bucket's free energy, as in the Fortran code `bucket_reweight_nobias` version 2.3. It runs next to the spline fit (`FIT SPLINE`), which stays the default.
+- **Two stitched profiles, side by side, in every output.** At a node shared by two buckets, the mean force is either not averaged (the original program) or averaged with inverse-variance weights.
+- **P(s1) from the n-D distribution.** P(s1) is always the integral of the reweighted n-D distribution over the other CVs. The n-D histogram is built in parallel, and moves to disk when it does not fit in memory.
+- **Error bars** (block jackknife) on every profile.
+- **Fixes:**
+  - The 1D profile was shifted by one grid node.
+  - The last node was missing.
+  - Torsion values were not wrapped before binning.
+  - A commented-out `#PRINT2D` line was read as `PRINT2D`.
 
 ---
 
 ## 1. What it does
 
-For each bucket folder it produces:
+For each bucket, in its folder:
 
 | File            | Meaning                                                        |
 |-----------------|---------------------------------------------------------------|
 | `ct.dat`        | WT-MetaD time-dependent constant *c(t)* (one row per hill)     |
 | `vbias.dat`     | Metadynamics bias *V(t)* (one row per MD/COLVAR frame)         |
-| `Pu.dat`        | Reweighted 1D probability and `-kT ln P` along the bucket CV   |
-| `gradients.dat` | Mean force `dF/ds` on the bucket's inner grid (spline)         |
+| `Pu.dat`        | P_h(s1), F_h(s1) = −kT_ext ln P_h(s1), its error, and the nodes used in the fit |
+| `gradients.dat` | The fitted F_h(s1), the mean force dF/ds1 and its error, on the window nodes |
 
-Then, in the directory where you run it, it writes the stitched results:
+In the directory where you run it:
 
-| File                   | Meaning                                                    |
-|------------------------|------------------------------------------------------------|
-| `fes_along_bucket.dat` | 1D free energy `F(s)` along the bucket CV (mean-force int.) |
-| `free_energy_2D.dat`   | 2D surface `F(s1, s2)` (only when a `PRINT2D` block exists) |
+| File                          | Meaning                                                   |
+|-------------------------------|-----------------------------------------------------------|
+| `fes_along_bucket.dat`        | 1D profile F1d(s1) at T_ext: F_noavg and F_avg (and, with `FIT GAUSS`, F_exact and F_hybrid), each with its error |
+| `fes_along_bucket_phys.dat`   | (ncv > 1) projection of F(s1, …, sn) at T_phys, for each F1d |
+| `free_energy_nD.bin`          | (ncv > 1) n-D free energy F(s1, …, sn); see `FORMAT_nD.md` and `read_nd.py` |
+| `free_energy_2D_cv<c>.dat`    | (`PRINT2D`) F(s1, s_c) at T_ext                           |
+| `free_energy_2D_phys_cv<c>.dat` | (`PRINT2D`) F(s1, s_c) at T_phys                        |
 
-The pipeline replaces what used to be four separate programs
-(`ct_factor.py`, `vbias_mpi.py`, `probability_spline.py`, `reweight_MF_new.py`);
-all of their logic is now inlined in `bucket_reweight.py`. Those standalone
-files are still present and usable on their own, but are **not** imported.
+The pipeline steps for each bucket are:
+1. c(t) and V_bias(t), as in version 1.
+2. The **n-D histogram** of all CVs, with the reweighting weight w(t) = exp((V_bias(t) − c(t))/kT_ext) of every frame, kept per time block.
+3. The **marginal** P_h(s1) = ∫ P_h(s1, s2, …, sn) ds2 … dsn and F_h(s1) = −kT_ext ln P_h(s1), with block-jackknife errors.
+4. The **fit** of F_h(s1), spline or Gaussian, which gives the mean force. Every jackknife sample is refitted.
+
+Then the buckets are **stitched** (section 7).
 
 ---
 
@@ -45,10 +63,10 @@ files are still present and usable on their own, but are **not** imported.
 
 - **Python 3.8+**
 - **NumPy** and **SciPy** (required)
-- **mpi4py** + an MPI runtime (OpenMPI / MPICH providing `mpirun`) - *optional*,
-  only needed to run the `vbias` step across multiple cores/nodes with true MPI.
+- **mpi4py** + an MPI runtime (OpenMPI / MPICH providing `mpirun`). This is *optional*. It runs the `vbias` step and the n-D histogram across several cores or nodes with true MPI. Without it, the histogram uses local processes.
 - **numba** - *optional*, enables a real-OpenMP (`prange`) kernel for `vbias`
-  (`--backend numba`). Without it the default NumPy backend is used.
+  (`--backend numba`). Without it the default NumPy backend is used. The
+  tests (`tests/`) need it.
 
 Quick environment check:
 
@@ -91,18 +109,19 @@ directory.
 
 ## 4. Input file: `bucketsampling.inp`
 
-Free-format, one record per line; trailing `# ...` comments and blank lines are
-ignored. Fortran-style reals (`1.0d0`, `-3.2D0`) are accepted.
+Free-format, one record per line. Trailing `# ...` comments, comment-only lines
+and blank lines are ignored. Fortran-style reals (`1.0d0`, `-3.2D0`) and `pi`,
+`-pi` are accepted.
 
 ### 4.1 Header (in this exact order)
 
 ```
 nbucket            # number of buckets (windows)
 ncv                # number of CVs printed in COLVAR (columns after time)
-iwrap(1:ncv)       # 0/1 per CV: 1 = periodic/torsion (wrap CVs into [-pi,pi]) separated by space
+iwrap(1:ncv)       # 0/1 per CV: 1 = periodic/torsion (period 2*pi) separated by space
 icv_metad(1:ncv)   # 0/1 per CV: 1 = a metadynamics bias acts on this CV separated by space
 icv_bucket         # which CV (1-based) the buckets run along
-T_phys  T_ext      # physical temp (K), extended/CV temp (K).  
+T_phys  T_ext      # physical temp (K), extended/CV temp (K)
 deltaT             # WT-MetaD bias factor
 ```
 
@@ -113,44 +132,38 @@ folder                         # bucket directory name (relative to --root)
 gmin gmax dgrid                # grid for CV 1   ┐
 gmin gmax dgrid                # grid for CV 2   │  ncv lines, one per CV
    ...                         #   ...           ┘
-t_min  t_max                   # MD-step window for the probability histogram
+t_min  t_max                   # MD-step window for the histogram
 w_cv   w_hill                  # COLVAR print stride / HILLS deposition stride
 ```
 
-### 4.3 Optional 2D block (at the very end)
+### 4.3 Optional keywords (after the buckets, any order)
 
-```
-PRINT2D
-icv2  gridmin2  gridmax2  dgrid2     # 2nd CV (1-based) and its grid for F(s1,s2)
-```
+| Keyword | Default | Meaning |
+|---|---|---|
+| `FIT SPLINE` | yes | Interpolating spline of order 4 through F_h(s1) of each bucket (the method of version 1) |
+| `FIT GAUSS [K [r]]` | K = sampled window nodes/2, r = 1.2 | Weighted least-squares fit of F_h(s1) with K+1 Gaussians, spaced h = range/K, of width r·h (von Mises functions for a window that is a full 2π circle) |
+| `STITCH NOAVG`, `AVERAGE`, `EXACT` or `HYBRID` | `AVERAGE` (SPLINE), `EXACT` (GAUSS) | Which stitched F1d the n-D file and the grid checks use. All profiles are always written. `EXACT` and `HYBRID` need `FIT GAUSS` |
+| `PRINT2D` + next line `c1 c2 …` | none | 2D surfaces of s1 with each listed CV (on that CV's grid from the bucket blocks) |
+| `BLOCKS n` | 10 | time blocks for the jackknife errors of the 1D profiles (≥ 2) |
+| `NDBLOCKS n` | 10 | time blocks kept in the n-D histogram, for the error of the T_phys projection (≥ 1) |
+| `MEMLIMIT x` | half the free memory / processes | memory budget in GB for the n-D histograms; above it the program uses disk mode |
+| `SCRATCH dir` | `--root` | directory of the scratch files (must be visible to all MPI processes) |
 
-Omit the `PRINT2D` block to compute only the 1D profile.
-
-In the above icv2 can be any CV other than the bucket-CV.
-
+The version-1 form `PRINT2D` + `icv2 gridmin2 gridmax2 dgrid2` is still read.
+The 2D surface then uses CV icv2 on its grid from the bucket blocks, and the
+program prints a note that the grid on the `PRINT2D` line is not used.
 
 ### 4.4 Key conventions
 
-- **Number of bins** along any CV: `nbin = round((gmax - gmin)/dgrid) + 1`.
-- **COLVAR file** It is iexpected to 1+ncv columns of CV values (for non-temperature accelerated version)
-  and extended CV values (for temperature accelerated version)
-- **`T_ext` is the reweighting temperature** is the auxiliary variable temperature. 
-  It used as `kT` everywhere; `T_phys` is informational only and not used by the code.
-- **`t_max < 0`** means "use all MD steps of that bucket" (= number of COLVAR
-  rows). `vbias.dat` is always computed for *every* COLVAR frame; the
-  `t_min..t_max` window only restricts the computing of probability histogram.
-- **Metad subset:** the bias is summed only over CVs with `icv_metad == 1`
-  (call it `ncv_mtd`). Therefore:
-  - `COLVAR` has `1 + ncv` columns: `time, cv_1 … cv_ncv`.
-  - `HILLS` has `1 + 2*ncv_mtd + 1` columns:
-    `time, center_1…center_ncv_mtd, sigma_1…sigma_ncv_mtd, height`.
-- **Bucket grids must tile the bucket CV:** equal `dgrid`, increasing
-  `gmin`/`gmax`, and `gmax` of bucket *i* equals `gmin` of bucket *i+1*.
-- **F(s1,s2) computation:** The code is assuming that the following is accurate:
-   F(s1,s2) = constant * Integral ds1 ds2 delta(s1-s1^prime) delta(s2-s2^prime)
-   even for a case where the number of CVs more than 2. Ideally, it should be computed from
-   projecting from P(s1,...sn) to P(s1,s2).
-   
+- **Grid nodes** along a CV: `nbin = round((gmax - gmin)/dgrid) + 1`, at gmin + j·(gmax − gmin)/(nbin − 1). A frame goes to its nearest node.
+- **No padding nodes:** the bucket-CV grid of a bucket is exactly its window gmin…gmax.
+- **Periodic CVs** (`iwrap = 1`) are wrapped into [gmin − d/2, gmin − d/2 + 2π) before binning, so no frame is lost at ±π. A grid that spans 2π (e.g. `-pi pi`) has nbin − 1 unique nodes, and +π is the same node as −π.
+- **The buckets must tile the bucket CV:** equal `dgrid`, increasing `gmin`/`gmax`, and `gmax` of bucket *i* equal to `gmin` of bucket *i+1*. The shared edge node is sampled by both buckets.
+- **The grids of the other CVs must be the same in every bucket.** They define the n-D histogram, the 2D surfaces and the T_phys projection, so they should cover the sampled range. Frames outside them still count in P_h(s1) (section 5), and the program reports them.
+- **COLVAR** has 1 + ncv (or more) columns: time, then the CVs. For TAMD/TASS these are the extended (auxiliary) variables.
+- **T_ext** is the temperature of the sampled CVs (the auxiliary variables for TAMD). It is the kT of the reweighting and of F1d. **T_phys** enters only the T_phys projection and the 2D T_phys surfaces.
+- **`t_max < 0`** means "use all MD steps of that bucket". `vbias.dat` is always computed for every COLVAR frame.
+- **Metad subset:** the bias is summed only over CVs with `icv_metad == 1` (call it `ncv_mtd`). `HILLS` has `1 + 2*ncv_mtd + 1` columns: `time, center_1…center_ncv_mtd, sigma_1…sigma_ncv_mtd, height`. The metad grids for c(t) are the bucket grids of those CVs.
 
 ### 4.5 Example (2 buckets, 2 CVs, both biased)
 
@@ -169,23 +182,43 @@ W1
  1 6               # w_cv w_hill
 W2
  0.0 1.0 0.1       # CV1 grid for bucket W2
- -1.0 1.0 0.1      # CV2 grid
+ -1.0 1.0 0.1      # CV2 grid (the same in every bucket)
  1 -1
  1 6
+FIT GAUSS          # optional: Gaussian fit instead of the spline
 PRINT2D
- 2 -1.0 1.0 0.1    # 2D surface over CV2
+ 2                 # 2D surface over CV2
 ```
-
-> **Metad subset example:** if only CV 1 carries the bias, set `icv_metad` to
-> `1 0`. Then `ncv_mtd = 1`, and `HILLS` must have `1 + 2*1 + 1 = 4` columns
-> (`time, center, sigma, height`), while `COLVAR` still has all 3 columns
-> (`time, cv1, cv2`).
 
 ---
 
-## 5. Running it
+## 5. What the program computes
 
-### 5.1 With the launcher script (recommended)
+### 5.1 The marginal of each bucket
+
+- **Weights.** Every frame gets the weight w(t) = exp((V_bias(t) − c(t))/kT_ext). Within a bucket, all weights are scaled by one constant, which cancels.
+- **Histogram.** The frames inside the window are binned on the window nodes of s1 times the grids of the other CVs. The bins are kept separately for `NDBLOCKS` time blocks.
+- **Marginal:**
+
+      P_h(s1) = Σ_{s2..sn} W_h(s1, s2, …, sn) / (W_h,total · ds1),   F_h(s1) = −kT_ext ln P_h(s1)
+
+  This is the n-D distribution integrated over the other CVs. Frames outside the other CVs' grids belong to that integral too, so they are counted.
+- **Node error σ_F:** a block jackknife over `BLOCKS` time blocks, but never below kT/√n_eff. Here n_eff = (Σw)²/Σw² is the Kish effective number of frames. A node that is empty in some time block is left out of the fit.
+
+### 5.2 The fit and the mean force
+
+The fit covers the window's sampled nodes, from the first to the last node with data. Nodes outside that range get `mask = 0`.
+
+- **`FIT SPLINE`:** an interpolating spline of order 4 (`scipy` `UnivariateSpline`, s = 0) through F_h at the nodes used. A window that is a full 2π circle uses a periodic cubic spline. The mean force is the spline's derivative.
+- **`FIT GAUSS`:** F(s) = c_0 + Σ_k c_k exp(−(s − μ_k)²/2w²), with K+1 centres over the fit range and w = r·h. Weights 1/σ_F² are used, with a ridge of 10⁻¹⁰ (relative). The fit is solved by QR. The program prints χ²/dof and warns above 3. The mean force is the derivative of the fit.
+
+Each jackknife sample is refitted the same way. This gives the error of the mean force at every node.
+
+---
+
+## 6. Running it
+
+### 6.1 With the launcher script (recommended)
 
 ```bash
 cd my_run                       # directory containing bucketsampling.inp
@@ -194,34 +227,25 @@ cd my_run                       # directory containing bucketsampling.inp
 
 | Arg       | Meaning                                            | Default              |
 |-----------|----------------------------------------------------|----------------------|
-| `NRANKS`  | MPI ranks for the `vbias` step                     | `2`                  |
+| `NRANKS`  | MPI ranks for the `vbias` step and the n-D histogram | `2`                |
 | `THREADS` | threads per rank for `vbias`                        | `1`                  |
 | `BACKEND` | `numpy` or `numba`                                 | `numpy`              |
 | `INPUT`   | control file                                       | `bucketsampling.inp` |
 | `ROOT`    | base dir holding the bucket folders                | `.`                  |
 | `FORCE`   | `force`/`1`/`yes` → recompute `ct.dat`/`vbias.dat` | *(reuse existing)*   |
 
-The script sets the thread/MPI environment, then runs the driver once. Total
-cores used by `vbias` = **`NRANKS × THREADS`**; keep it ≤ your physical cores.
-
-Examples:
+Total cores used = **`NRANKS × THREADS`**; keep it ≤ your physical cores.
 
 ```bash
 ./run_bucket_reweight.sh 4 1 numpy                 # 4 MPI ranks
-./run_bucket_reweight.sh 8 1 numpy                 # 8 MPI ranks
 ./run_bucket_reweight.sh 4 2 numba                 # 4 ranks x 2 threads (numba)
-./run_bucket_reweight.sh 1 8 numba                 # no MPI, 8 threads, 1 node
 ./run_bucket_reweight.sh 4 1 numpy bucketsampling.inp . force   # force recompute
 ```
 
 Override the Python interpreter with `PYTHON=...`, and the MPI temp dir with
 `MPI_TMPDIR=...` (defaults to `/tmp`, which avoids macOS PMIx tmpdir issues).
 
-It is advisable to test the performance on your resources. In some cases that we have tested, 
-using 1 thread but multiple MPI ranks seem to perform better than using multiple threads 
-and 1 MPI rank.
-
-### 5.2 Calling the driver directly
+### 6.2 Calling the driver directly
 
 ```bash
 python bucket_reweight.py [INPUT] [options]
@@ -231,124 +255,159 @@ python bucket_reweight.py [INPUT] [options]
 |---------------------|---------------------------------------------------------------|
 | `INPUT`             | control file (default `bucketsampling.inp`)                   |
 | `--root DIR`        | base directory of the bucket folders (default `.`)            |
-| `--nranks N`        | MPI ranks for the `vbias` step (default `1`)                  |
+| `--nranks N`        | MPI ranks (or local processes) for `vbias` and the histogram (default `1`) |
 | `--threads T`       | threads per rank for `vbias` (default `1`)                    |
 | `--backend B`       | `numpy` (default) or `numba`                                  |
 | `--force`           | recompute `ct.dat`/`vbias.dat` even if they already exist     |
-| `--no-reweight`     | stop after per-bucket files; skip the final stitching         |
-| `-v`, `--verbose`   | extra per-grid / per-bucket diagnostics in the stitching step |
-
-Example:
-
-```bash
-export OMP_NUM_THREADS=1 TMPDIR=/tmp
-python bucket_reweight.py bucketsampling.inp --root . --nranks 4 --backend numpy --force
-```
+| `--no-reweight`     | stop after the per-bucket files; skip the stitching           |
+| `-v`, `--verbose`   | extra output                                                  |
 
 ---
 
-## 6. How the parallelism works
+## 7. Stitching: the 1D profile F1d(s1)
 
-The driver is **serial** — it processes one bucket folder at a time. Only the
-expensive `vbias` step is parallel. Because a serial process cannot turn itself
-into MPI ranks, the driver **re-launches itself under `mpirun`** in a hidden
-worker mode, once per bucket:
+The buckets share only their edge nodes. All profiles are at T_ext, have minimum 0, and carry a block-jackknife error. Each jackknife sample's fits are stitched the same way, and the error is relative to the minimum.
 
-```
-mpirun -np N python bucket_reweight.py <inp> --vbias-worker --bucket-index i ...
-```
+| Column | Rule |
+|---|---|
+| `F_noavg` | Trapezoid rule over the mean forces. At a node shared by two buckets, the mean force of the bucket whose window **starts** there is used. This is what version 1 did (without its one-node shift). |
+| `F_avg` | Trapezoid rule. At a shared node, the two buckets' mean forces are averaged with **inverse-variance** weights (jackknife variances). The window end of a fit, its least certain point, therefore counts less. |
+| `F_exact` (GAUSS) | The integral of the mean force over a grid interval is F_fit(s_i) − F_fit(s_i−1), exactly. Within a bucket the profile is the fit itself, and the buckets join at their edge nodes. No mean force is used. |
+| `F_hybrid` (GAUSS) | `F_exact`, except on the two intervals next to a shared node, where the `F_avg` rule is used. |
 
-- You never type `mpirun` yourself, and you never run the driver under `mpirun`.
-- Each rank computes its share of MD steps (round-robin for load balance); rank 0
-  writes `vbias.dat`.
-- If `mpirun`/`mpi4py` are unavailable, or `--nranks 1`, `vbias` is computed
-  **in-process** (NumPy, optionally numba threads) automatically.
-
-Two knobs:
-
-- **`--nranks`** → MPI processes (scale across cores/nodes).
-- **`--threads`** → shared-memory threads per rank. Real OpenMP threads with
-  `--backend numba`; faster vectorized/BLAS math with `--backend numpy`.
-
-You'll see, per bucket, either
-
-```
-vbias.dat: COMPUTING (mpirun -np 4 x 1 threads, self-worker) ...   # true MPI
-vbias.dat: COMPUTING (single process x 1 threads) ...              # in-process
-```
+- **Unsampled nodes.** If a node between sampled ones is unsampled, the program warns: F across it is not determined.
+- **Periodic bucket CV over a full circle.** The loop sum of the increments is spread evenly so that F closes.
+- **Choosing a profile.** On synthetic data (section 10), `F_avg` was more accurate than `F_noavg`, and `F_exact` was the most accurate with `FIT GAUSS`.
 
 ---
 
-## 7. Reusing vs. recomputing
+## 8. Outputs (ncv > 1): n-D, T_phys and 2D
 
-By default, if a bucket folder already contains `ct.dat` or `vbias.dat`, they are
-**reused** (you'll see `FOUND existing file -> REUSED`). `Pu.dat` and
-`gradients.dat` are always rebuilt from them. To recompute the expensive files,
-pass `--force` (or the `FORCE` arg to the launcher); you'll then see `COMPUTED`.
+- **n-D free energy:** F(s1, s_r) = F1d(s1) − kT_ext ln p(s_r | s1) → `free_energy_nD.bin` (binary, `FORMAT_nD.md`).
+  - p is the conditional density of the n-D histogram.
+  - At a shared node, the two buckets' conditionals are averaged with their n_eff as weights.
+  - F1d is the profile chosen by `STITCH`.
+  - For TAMD/TASS this is the physical F on the grid.
+- **Projection at T_phys:** F_phys(s1) = −kT_phys ln Σ_r exp(−F(s1, s_r)/kT_phys) dV_r → `fes_along_bucket_phys.dat`.
+  - Columns: `s1  Fphys_noavg σ  Fphys_avg σ  mask  [Fphys_exact|hybrid σ]  Fphys(2x)  Fphys(4x)`.
+  - **Error:** the jackknife of F1d (`BLOCKS`) and of the conditional term (`NDBLOCKS`), in quadrature.
+  - **Grid check:** `Fphys(2x)` and `(4x)` are the same projection with the other CVs' bins merged 2 and 4 at a time. The program prints RMS(ΔF/σ) and warns when the 2× value exceeds 1, which means the projection depends on the grid.
+  - With T_ext = T_phys, F_phys = F1d.
+- **2D surfaces** (`PRINT2D`), for each listed CV c:
+  - **`free_energy_2D_cv<c>.dat`:** `s1  s_c  F_noavg  F_avg  [F_exact|hybrid]  P(s_c|s1)` at T_ext, with F = F1d(s1) − kT_ext ln P(s_c|s1).
+  - **`free_energy_2D_phys_cv<c>.dat`:** `s1  s_c  F_noavg  F_avg  [F_…]  F_phys(2x)` at T_phys, with the remaining CVs integrated out at T_phys.
+  - Both files have min 0 per column, NaN where there is no data, and a blank line after each s1 block (gnuplot `pm3d`).
 
----
+Reading the n-D file:
 
-## 8. Output file formats
+```python
+from read_nd import read_nd
+d = read_nd('free_energy_nD.bin')     # d['F'][i_other..., i_s1], d['axes'], d['fmin']
+```
 
-- **`ct.dat`** — `hill_index   c(t)`  (one row per HILLS line) (See Eq. 12 of Ref.)
-- **`vbias.dat`** — `md_step   V_bias`  (one row per COLVAR frame; `V` is shifted
-  so `V(step 1) = 0`) (See Eq. 6 of Ref.)
-- **`Pu.dat`** — `s   P(s)   -kT·ln P(s)`  on the bucket CV grid (See Eq.10 of Ref.)
-- **`gradients.dat`** — `s   F(s)   dF/ds`  on the inner grid (See Eq. 9 of Ref.)
-  (`nbin-1` points: `gmin … gmax-dgrid`)
-- **`fes_along_bucket.dat`** — `s   F(s)`  (1D profile, kJ/mol) (See Eq. 9 of Ref.)
-- **`free_energy_2D.dat`** — `s1   s2   F(s1,s2)   P(s2|s1)`  with a blank line
-  after each `s1` block (gnuplot `pm3d`/`splot`-friendly) (See Eq. 15, 8 of Ref.)
-
-Energies are in **kJ/mol** (`kB = 8.314472e-3 kJ/mol/K`); verify your simulation
-outputs use the same units.
+Per-bucket files:
+- **`Pu.dat`:** `s  P_h(s)  F_h(s)  sigma_F  used`. The first three columns have the same meaning as in version 1.
+- **`gradients.dat`:** `s  F_fit  dF/ds  sigma(dF/ds)  in_fit_range`. It now covers all window nodes, the edge node included.
 
 Quick plots (gnuplot):
 
 ```gnuplot
-plot 'fes_along_bucket.dat' u 1:2 w lp           # 1D
-set pm3d map; splot 'free_energy_2D.dat' u 1:2:3 # 2D
+plot 'fes_along_bucket.dat' u 1:2:3 w yerr t 'noavg', '' u 1:4:5 w yerr t 'avg'
+set pm3d map; splot 'free_energy_2D_cv2.dat' u 1:2:4
 ```
 
 ---
 
-## 9. Typical workflow
+## 9. Parallelism, memory and disk mode
+
+- **`vbias`.** As in version 1, the driver re-launches itself under `mpirun`, once per bucket, with `--nranks` ranks.
+- **n-D histogram.**
+  - The COLVAR file is split into `--nranks` byte ranges. Each MPI rank, or each local process when MPI is not available, histograms one range. No process holds the whole trajectory.
+  - The histogram is stored sparse, as one entry per non-empty bin, so its size is at most the number of frames.
+  - Each worker writes its partial sums to scratch files. The program then merges them, one slab of s1 nodes at a time.
+- **Memory mode** (when the merge fits in the budget). The merged histogram stays in RAM.
+- **Disk mode** (otherwise). The merged slabs stay on disk and are read back one slab at a time. The budget is `MEMLIMIT`, or half the available RAM.
+- **Same results.** Disk mode and any number of processes give the same results. Only floating-point summation order can differ, at the 1e-14 level.
+- **Scratch files** go to a temporary folder `bucket_scratch_<pid>` in `SCRATCH`, which is deleted at the end.
+
+---
+
+## 10. Tests and validation
+
+```bash
+tests/run_tests.sh [WORKDIR]        # ~1 min; needs numpy, scipy, numba
+```
+
+**Test data.** `tests/make_synthetic.py` makes bucket runs with an exactly known surface:
+- overdamped Langevin dynamics at T_ext,
+- real WT-MetaD on the bucket CV (HILLS written as PLUMED writes them),
+- quartic walls outside each window.
+
+There are two cases:
+- `3cv`: 3 CVs, T_ext = 900 K, T_phys = 300 K.
+- `tors`: 2 torsions on a full circle, T_ext = 600 K, T_phys = 300 K.
+
+**What the script checks.**
+- `tests/check_synthetic.py --strict` compares every profile with the truth.
+- The MPI run and the disk-mode run must equal the serial run.
+
+**Results** (4 buckets × 200k frames each). RMS error in kJ/mol; coverage = share of nodes within 2σ of the truth.
+
+| Case, fit | F_noavg | F_avg | F_exact | Fphys_avg | coverage |
+|---|---|---|---|---|---|
+| 3cv, SPLINE | 0.74 | 0.52 | | 0.54 | 96–100% |
+| 3cv, GAUSS  | 0.67 | 0.50 | 0.41 | 0.52 | 99–100% |
+| tors, SPLINE | 0.36 | 0.30 | | 0.33 | 92–98% |
+| tors, GAUSS  | 0.47 | 0.39 | 0.37 | 0.32 | 87–96% |
+
+The 2D surfaces at T_ext agree with the truth to about 1 kJ/mol RMS, over F < 6 kT.
+
+**Comparison with version 1** on a 6-bucket alanine-dipeptide run:
+- `F_noavg` equals the version-1 profile, with its one-node shift undone, to within 0.14 kJ/mol.
+- The difference comes from frames near ±π, which version 1 did not wrap.
+
+---
+
+## 11. Typical workflow
 
 ```bash
 cd my_run
-# 1. First run: compute everything with 4 MPI ranks
+./run_bucket_reweight.sh 4 1 numpy                    # first run: everything
+# change FIT / STITCH / PRINT2D / grids of the other CVs, then rerun
+# (ct.dat & vbias.dat are reused automatically)
 ./run_bucket_reweight.sh 4 1 numpy
-# 2. Re-tune the 2D grid / window in bucketsampling.inp, then re-stitch fast
-#    (ct.dat & vbias.dat are reused automatically)
-./run_bucket_reweight.sh 4 1 numpy
-# 3. Changed temperature / bias factor / HILLS? force a clean recompute
-./run_bucket_reweight.sh 4 1 numpy bucketsampling.inp . force
+./run_bucket_reweight.sh 4 1 numpy bucketsampling.inp . force   # new HILLS / temperature
 ```
 
 ---
 
-## 10. Troubleshooting
+## 12. Troubleshooting
 
 | Message / symptom                                            | Likely cause & fix                                                                 |
 |-------------------------------------------------------------|------------------------------------------------------------------------------------|
-| `running vbias as a single threaded process` (with `--nranks>1`) | `mpi4py` or `mpirun` not found. Install MPI; ensure `mpirun` is on `PATH`.    |
+| `running vbias as a single process` (with `--nranks>1`)     | `mpi4py` or `mpirun` not found. The histogram still uses local processes.          |
 | `missing COLVAR/HILLS in <folder>`                          | The bucket folder lacks input files, or `--root` points to the wrong place.        |
 | `HILLS columns (...) < expected ...`                        | `icv_metad` count vs. HILLS columns mismatch (`HILLS = 1 + 2*ncv_mtd + 1`).        |
-| `gradients.dat for bucket k has N rows, expected M`         | Bucket grid changed after `gradients.dat` was written — run with `--force`.         |
-| `grid spacing / gridmin / gridmax / tiling` errors          | Bucket grids along the bucket CV must share `dgrid` and tile contiguously.          |
+| `the buckets must tile the bucket CV` / `grid spacing`      | Bucket grids along the bucket CV must share `dgrid` and tile contiguously.         |
+| `the grid of CV k in bucket b differs from bucket 1`        | Give every bucket the same grid for the non-bucket CVs.                            |
+| `frames ... outside the grids of the other CVs` (warning)   | Widen those grids; the n-D, 2D and T_phys outputs miss these frames.               |
+| `chi2/dof > 3` (FIT GAUSS)                                  | The fit does not follow F_h within its errors: increase K (`FIT GAUSS K`).         |
+| `no node of the window is sampled in every time block`      | Too few frames, or reduce `BLOCKS`.                                                |
+| `unsampled node ... between sampled ones`                   | A gap in the sampling: F across it is not determined.                              |
+| `vbias.dat has N rows, need M`                              | Stale `vbias.dat`; rerun with `--force`.                                           |
 | `t_max (...) > md_steps (...)`                              | `t_max` exceeds the number of COLVAR frames; lower it or use `-1` for "all".        |
-| `i_mtd computation` error                                   | `w_cv`/`w_hill` inconsistent with HILLS length; check the deposition stride.        |
 | PMIx / tmpdir error from `mpirun` (macOS)                   | Set `MPI_TMPDIR=/tmp` (the launcher already does this).                             |
-
-For more diagnostics during the stitching step, add `-v`.
 
 ---
 
-## 11. Files 
+## 13. Files
 
 | File                       | Role                                                       |
 |----------------------------|------------------------------------------------------------|
 | `bucket_reweight.py`       | **Main self-contained driver** (run this)                  |
 | `run_bucket_reweight.sh`   | Launcher: sets thread/MPI env and runs the driver          |
 | `bucketsampling.inp`       | Control input file (you provide/edit this)                 |
-
+| `compute_lambda.py`        | Wall positions from the hill spacing                       |
+| `read_nd.py`, `FORMAT_nD.md` | Reader and format of `free_energy_nD.bin`                |
+| `CHANGES.md`               | Changes in version 2.0                                     |
+| `tests/`                   | Synthetic test data generator, checks, test script         |
