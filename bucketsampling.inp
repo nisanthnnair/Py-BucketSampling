@@ -40,5 +40,6 @@ W6
 #STITCH AVERAGE         #profile for the n-D/T_phys/2D outputs: NOAVG, AVERAGE, EXACT, HYBRID
 #BLOCKS 10              #time blocks for the jackknife errors
 #MEMLIMIT 4             #memory budget (GB) for the n-D histograms; above it: disk mode
+#OUTGRID 0.1            #spacing of the output lattice along the bucket CV (default: automatic; every bucket edge on it)
 PRINT2D
   2                     #2D surfaces of the bucket CV with these CVs (list)

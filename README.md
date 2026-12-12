@@ -192,6 +192,7 @@ W2
  1 -1
  1 6
 FIT GAUSS          # optional: Gaussian fit instead of the spline
+OUTGRID 0.05       # optional: spacing of the output lattice of fes_along_bucket.dat
 PRINT2D
  2                 # 2D surface over CV2
 ```
@@ -413,6 +414,21 @@ cd my_run
 ./run_bucket_reweight.sh 4 1 numpy
 ./run_bucket_reweight.sh 4 1 numpy bucketsampling.inp . force   # new HILLS / temperature
 ```
+
+**A study of the grid spacing along the bucket CV** (version 2.1). Keep η_L, η_U and `OUTGRID` fixed and change only `dgrid` of the bucket CV, one copy of the input per spacing:
+
+```bash
+for d in 0.01 0.02 0.04; do
+    sed -E "s/ 0\.02\$/ $d/" bs.inp > bs_$d.inp   # the bucket-CV lines end in dgrid 0.02
+    rm -f W*/ct.dat                     # c(t) is computed on the bucket grid: recompute it
+    ./run_bucket_reweight.sh 4 1 numpy bs_$d.inp
+    mkdir -p d_$d && mv fes_along_bucket*.dat free_energy_*D* d_$d/ 2>/dev/null
+done
+```
+
+- **`ct.dat` depends on the grid.** It is computed on the bucket grids of the biased CVs, and it is reused when it exists. Delete it, or use `force`, when `dgrid` of a biased CV changes.
+- **`vbias.dat` does not depend on the grid** and can be kept.
+- With the same `OUTGRID`, `fes_along_bucket.dat` of every run has the same s1 column, so the profiles can be compared node by node.
 
 ---
 
