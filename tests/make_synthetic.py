@@ -244,7 +244,7 @@ def main():
         ax.append(nn)
         dd.append(dx)
     dv = float(np.prod(dd[1:]))
-    tr = {"s1": s1}
+    tr = {"s1": s1, "periodic": periodic}
     for lab, T in (("ext", t_ext), ("phys", t_phys)):
         rho, _ = bin_avg_density(case, KB * T, ax, dd, periodic)
         f1 = -KB * T * np.log(rho.reshape(rho.shape[0], -1).sum(1) * dv)

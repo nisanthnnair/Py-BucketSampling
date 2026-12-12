@@ -1,4 +1,4 @@
-# bucket_reweight.py - User Manual (Py-BucketSampling, Version 2.0)
+# bucket_reweight.py - User Manual (Py-BucketSampling, Version 2.1)
 
 A single, self-contained Python program that reconstructs free-energy surfaces
 from **bucket (window) sampling with well-tempered metadynamics (WT-MetaD)**.
@@ -15,7 +15,11 @@ See Ref https://doi.org/10.1021/acs.jctc.4c00776 for details.
 
 Note that this code is an experimental one, differs from the ones used in the above publication for making the entire postprocessing pipeline simple to execute. The code has only been tested for a few examples. Thus you may use the code with caution. If you find any bugs, report it to nnair@iitk.ac.in (Nisanth N. Nair, IIT Kanpur).
 
-**New in version 2.0** (details in `CHANGES.md`):
+**New in version 2.1** (details in `CHANGES.md`):
+- **Each bucket can have its own grid spacing along the bucket CV,** while η_L and η_U stay as they are. You can therefore study how the results depend on the spacing. Each bucket's histogram and fit use its own nodes. The fits are evaluated and stitched on one output lattice that contains every bucket edge (section 7.1). The new keyword `OUTGRID d` sets that lattice's spacing.
+- Inputs in which all buckets share one spacing give byte-identical results to version 2.0.
+
+**New in version 2.0**:
 - **`FIT GAUSS`:** a Gaussian least-squares fit of each bucket's free energy, as in the Fortran code `bucket_reweight_nobias` version 2.3. It runs next to the spline fit (`FIT SPLINE`), which stays the default.
 - **Two stitched profiles, side by side, in every output.** At a node shared by two buckets, the mean force is either not averaged (the original program) or averaged with inverse-variance weights.
 - **P(s1) from the n-D distribution.** P(s1) is always the integral of the reweighted n-D distribution over the other CVs. The n-D histogram is built in parallel, and moves to disk when it does not fit in memory.
@@ -148,6 +152,7 @@ w_cv   w_hill                  # COLVAR print stride / HILLS deposition stride
 | `NDBLOCKS n` | 10 | time blocks kept in the n-D histogram, for the error of the T_phys projection (≥ 1) |
 | `MEMLIMIT x` | half the free memory / processes | memory budget in GB for the n-D histograms; above it the program uses disk mode |
 | `SCRATCH dir` | `--root` | directory of the scratch files (must be visible to all MPI processes) |
+| `OUTGRID d` | automatic (section 7.1) | spacing of the output lattice of the stitched profile along the bucket CV. Every bucket edge must lie on it |
 
 The version-1 form `PRINT2D` + `icv2 gridmin2 gridmax2 dgrid2` is still read.
 The 2D surface then uses CV icv2 on its grid from the bucket blocks, and the
@@ -158,7 +163,8 @@ program prints a note that the grid on the `PRINT2D` line is not used.
 - **Grid nodes** along a CV: `nbin = round((gmax - gmin)/dgrid) + 1`, at gmin + j·(gmax − gmin)/(nbin − 1). A frame goes to its nearest node.
 - **No padding nodes:** the bucket-CV grid of a bucket is exactly its window gmin…gmax.
 - **Periodic CVs** (`iwrap = 1`) are wrapped into [gmin − d/2, gmin − d/2 + 2π) before binning, so no frame is lost at ±π. A grid that spans 2π (e.g. `-pi pi`) has nbin − 1 unique nodes, and +π is the same node as −π.
-- **The buckets must tile the bucket CV:** equal `dgrid`, increasing `gmin`/`gmax`, and `gmax` of bucket *i* equal to `gmin` of bucket *i+1*. The shared edge node is sampled by both buckets.
+- **The buckets must tile the bucket CV:** increasing `gmin`/`gmax`, and `gmax` of bucket *i* equal to `gmin` of bucket *i+1*. The shared edge node is sampled by both buckets.
+- **`dgrid` of the bucket CV may differ between buckets** (version 2.1). A bucket's actual spacing is d_i = (gmax − gmin)/(nbin − 1), so that its nodes start at η_L and end at η_U. This can differ from `dgrid` when the width is not a multiple of it: for example, a width of 0.25 with `dgrid 0.02` gives 13 nodes and d = 0.02083. The program prints each d_i.
 - **The grids of the other CVs must be the same in every bucket.** They define the n-D histogram, the 2D surfaces and the T_phys projection, so they should cover the sampled range. Frames outside them still count in P_h(s1) (section 5), and the program reports them.
 - **COLVAR** has 1 + ncv (or more) columns: time, then the CVs. For TAMD/TASS these are the extended (auxiliary) variables.
 - **T_ext** is the temperature of the sampled CVs (the auxiliary variables for TAMD). It is the kT of the reweighting and of F1d. **T_phys** enters only the T_phys projection and the 2D T_phys surfaces.
@@ -279,11 +285,35 @@ The buckets share only their edge nodes. All profiles are at T_ext, have minimum
 - **Periodic bucket CV over a full circle.** The loop sum of the increments is spread evenly so that F closes.
 - **Choosing a profile.** On synthetic data (section 10), `F_avg` was more accurate than `F_noavg`, and `F_exact` was the most accurate with `FIT GAUSS`.
 
+### 7.1 Buckets with different spacings: the output lattice
+
+The stitched profile lives on one **output lattice** s1 = gmin1 + j·d_out, from gmin of the first bucket to gmax of the last. It is written to `fes_along_bucket.dat`.
+
+- **The output lattice holds every bucket edge.** The shared edge nodes, and the averaging there, work as before.
+- **Each bucket's fit is evaluated on the output nodes inside its fit range.** Both fits give F_fit(s) and dF/ds at any s:
+  - the Gaussian or von Mises sum (`FIT GAUSS`),
+  - the spline (`FIT SPLINE`).
+  
+  So does every jackknife refit, which keeps the error bars. The output nodes outside the fit range get no contribution from that bucket. The fit is never extrapolated.
+- **Choice of d_out.**
+  1. With `OUTGRID d`, d_out is d, adjusted so that the lattice ends exactly at the last edge. The program stops if an edge is not on that lattice.
+  2. Otherwise, if all buckets have the same spacing, d_out is that spacing. This is exactly version 2.0.
+  3. Otherwise, d_out is the largest spacing ≤ the finest bucket spacing that puts every bucket edge on a node. Its value is G/m, where G is the greatest common divisor of the edge distances.
+
+     Example: edges −0.85, −0.60, −0.20, 0.027, 0.35, 0.45, 0.65, 0.82 with `dgrid 0.02` give G = 0.001, so d_out = 0.001 (1671 nodes). The edge 0.027 forces this.
+- **What stays per bucket:** `Pu.dat`, `gradients.dat`, the fit (and its default K = window nodes/2), and the `chi2/dof` report.
+- **A study of the grid spacing.** Change only `dgrid` of the bucket CV. Keep `OUTGRID` fixed, so that the profiles of the runs are on the same nodes and can be subtracted directly.
+  - `FIT GAUSS` with a fixed `K` separates the effect of the spacing from that of the fit's smoothing. With the default K = nodes/2, the fit gets smoother as the grid gets coarser.
+  - `FIT SPLINE` passes through every point and can overshoot between coarse nodes. Prefer `FIT GAUSS` for such a study.
+
 ---
 
 ## 8. Outputs (ncv > 1): n-D, T_phys and 2D
 
-- **n-D free energy:** F(s1, s_r) = F1d(s1) − kT_ext ln p(s_r | s1) → `free_energy_nD.bin` (binary, `FORMAT_nD.md`).
+- **s1 nodes of these outputs.** The n-D histogram exists only at the buckets' own nodes. These outputs therefore use the union of those nodes, which is not uniform when the spacings differ (version 2.1).
+  - F1d at such a node s, in bucket h, is F1d(a) + F_fit,h(s) − F_fit,h(a), where a is the nearest output node inside the fit range. This is exact within the bucket's fit.
+  - With one common spacing, these nodes are the output lattice, as in version 2.0.
+- **n-D free energy:** F(s1, s_r) = F1d(s1) − kT_ext ln p(s_r | s1) → `free_energy_nD.bin` (binary, `FORMAT_nD.md`; format version 2 stores the s1 nodes explicitly when they are not uniform).
   - p is the conditional density of the n-D histogram.
   - At a shared node, the two buckets' conditionals are averaged with their n_eff as weights.
   - F1d is the profile chosen by `STITCH`.
@@ -349,6 +379,11 @@ There are two cases:
 
 **What the script checks.**
 - `tests/check_synthetic.py --strict` compares every profile with the truth.
+- The same data with a different spacing in each bucket (version 2.1) is also checked against the truth:
+  - `3cv`: 0.04, 0.05, 0.1 and 0.08,
+  - `tors`: π/24, π/18, π/12 and π/30.
+  
+  The truth is interpolated to the s1 values of the output files.
 - The MPI run and the disk-mode run must equal the serial run.
 
 **Results** (4 buckets × 200k frames each). RMS error in kJ/mol; coverage = share of nodes within 2σ of the truth.
@@ -388,7 +423,9 @@ cd my_run
 | `running vbias as a single process` (with `--nranks>1`)     | `mpi4py` or `mpirun` not found. The histogram still uses local processes.          |
 | `missing COLVAR/HILLS in <folder>`                          | The bucket folder lacks input files, or `--root` points to the wrong place.        |
 | `HILLS columns (...) < expected ...`                        | `icv_metad` count vs. HILLS columns mismatch (`HILLS = 1 + 2*ncv_mtd + 1`).        |
-| `the buckets must tile the bucket CV` / `grid spacing`      | Bucket grids along the bucket CV must share `dgrid` and tile contiguously.         |
+| `the buckets must tile the bucket CV`                       | Bucket grids along the bucket CV must tile contiguously (gmax of i = gmin of i+1). |
+| `no output lattice of at most ... nodes holds all the bucket edges` | The edges have no common divisor of a usable size (e.g. irrational edges rounded differently): give `OUTGRID d`. |
+| `OUTGRID d: the bucket edges ... are not all on a lattice`  | Choose d so that every edge is a multiple of d from the first edge.                 |
 | `the grid of CV k in bucket b differs from bucket 1`        | Give every bucket the same grid for the non-bucket CVs.                            |
 | `frames ... outside the grids of the other CVs` (warning)   | Widen those grids; the n-D, 2D and T_phys outputs miss these frames.               |
 | `chi2/dof > 3` (FIT GAUSS)                                  | The fit does not follow F_h within its errors: increase K (`FIT GAUSS K`).         |
@@ -409,5 +446,5 @@ cd my_run
 | `bucketsampling.inp`       | Control input file (you provide/edit this)                 |
 | `compute_lambda.py`        | Wall positions from the hill spacing                       |
 | `read_nd.py`, `FORMAT_nD.md` | Reader and format of `free_energy_nD.bin`                |
-| `CHANGES.md`               | Changes in version 2.0                                     |
+| `CHANGES.md`               | Changes in versions 2.0 and 2.1                            |
 | `tests/`                   | Synthetic test data generator, checks, test script         |

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Py-BucketSampling, Version 2.0 -- bucket-sampling reweighting and free-energy
+Py-BucketSampling, Version 2.1 -- bucket-sampling reweighting and free-energy
 surfaces from WT-MetaD bucket (window) runs.
 
 This program reads ONE control file (`bucketsampling.inp`) and runs the whole
@@ -23,10 +23,13 @@ pipeline:
      F_noavg : at a node shared by two buckets the mean force of the bucket
                whose window starts there is used (the original program)
      F_avg   : the inverse-variance average of the two buckets' mean forces
-   FIT GAUSS adds F_exact (exact integral of the fits) and F_hybrid
+   FIT GAUSS adds F_exact (exact integral of the fits) and F_hybrid.
+   The fits are evaluated on the output lattice (see Conventions), so the
+   buckets may use different grid spacings along the bucket CV.
                                       ->  fes_along_bucket.dat
 7. ncv > 1: n-D free energy F(s1,...,sn) = F1d(s1) - kT_ext ln p(s_r|s1),
-   its projection at T_phys, and 2D surfaces (PRINT2D)
+   its projection at T_phys, and 2D surfaces (PRINT2D), on the histogram
+   nodes of the buckets along s1
                                       ->  free_energy_nD.bin,
                                           fes_along_bucket_phys.dat,
                                           free_energy_2D_cv<c>.dat,
@@ -44,6 +47,13 @@ Conventions
   before binning.  A grid spanning 2*pi has nbin - 1 unique nodes.
 * The buckets must tile the bucket CV (gmax of bucket i = gmin of bucket i+1);
   the grids of the other CVs must be the same in all buckets.
+* Along the bucket CV each bucket may have its own spacing d_i (version 2.1).
+  The histogram and the fit of a bucket use its own nodes eta_L + k*d_i.
+  The stitched profile is built on one OUTPUT LATTICE gmin1 + j*d_out that
+  contains every bucket edge: d_out = the common spacing if all buckets have
+  it, else the largest spacing <= min(d_i) that puts every edge on a node,
+  or the value of the OUTGRID keyword.  Each bucket's fit is evaluated there.
+  The n-D, T_phys and 2D outputs use the union of the buckets' own nodes.
 * t_max < 0  ->  all COLVAR frames.
 
 Usage:
@@ -54,7 +64,8 @@ Usage:
 Each bucket folder must contain COLVAR and HILLS.  Existing ct.dat / vbias.dat
 are REUSED unless --force is given.
 
-(Nisanth N. Nair/nnair@iitk.ac.in; Version 1: Jun 12, 2026; Version 2.0: Dec 2026)
+(Nisanth N. Nair/nnair@iitk.ac.in; Version 1: Jun 12, 2026; Version 2.0: Dec 2026;
+ Version 2.1: Dec 2026)
 """
 
 from __future__ import annotations
@@ -75,7 +86,7 @@ from pathlib import Path
 import numpy as np
 from scipy.interpolate import CubicSpline, UnivariateSpline
 
-VERSION = "2.0"
+VERSION = "2.1"
 KB = 8.314472e-3        # kJ/(mol*K)
 SPLINE_K = 4            # fes spline order (FIT SPLINE)
 MIN_PROB = 1.0e-32      # probability floor inside the log
@@ -83,6 +94,7 @@ GRID_ERR = 1.0e-4       # grid-consistency tolerance for checks within the progr
 TWOPI = 2.0 * np.pi
 RIDGE = 1.0e-10         # relative ridge of the Gaussian fit (FIT GAUSS)
 LNONE = -1.0e300        # "log of zero"
+MAX_OUT_NODES = 2_000_000   # largest automatic output lattice along the bucket CV
 CHUNK_BYTES = 16 * 1024 * 1024   # COLVAR text read per step by a histogram worker
 
 SCRIPT_PATH = Path(__file__).resolve()   # used to re-exec self for the MPI workers
@@ -292,7 +304,8 @@ def parse_bucketsampling(text: str) -> dict:
 
     # ---- optional keywords, any order, after the buckets ------------------- #
     opt = dict(fit="SPLINE", fit_k=0, fit_r=1.2, stitch=None, blocks=10,
-               ndblocks=10, memlimit=0.0, scratch=None, print2d=[], print2d_note=None)
+               ndblocks=10, memlimit=0.0, scratch=None, print2d=[], print2d_note=None,
+               outgrid=0.0)
     while True:
         raw = rdr.raw_line()
         if raw is None:
@@ -344,6 +357,12 @@ def parse_bucketsampling(text: str) -> dict:
             opt["memlimit"] = _to_float(tok[1])
         elif kw == "SCRATCH":
             opt["scratch"] = tok[1]
+        elif kw == "OUTGRID":
+            if len(tok) < 2:
+                die("OUTGRID must be followed by the spacing of the output lattice")
+            opt["outgrid"] = _to_float(tok[1])
+            if opt["outgrid"] <= 0.0:
+                die("OUTGRID: the spacing must be > 0")
         else:
             die(f"unknown keyword after the buckets: {raw.strip()!r}")
     if opt["stitch"] is None:
@@ -748,42 +767,77 @@ class Layout:
         bks = cfg["buckets"]
         per_b = cfg["iwrap"][icvb] == 1
 
-        # ---- bucket CV: windows tiling the global lattice ------------------- #
+        # ---- bucket CV: one window per bucket, each with its own spacing ---- #
         raw = []
         for ib, b in enumerate(bks):
             gmin, gmax, dg = b["grids"][icvb]
+            if not gmax > gmin or dg <= 0.0:
+                die(f"bucket {ib + 1}: the bucket-CV grid needs gmax > gmin and dgrid > 0")
             nb = nbins_from_grid(gmin, gmax, dg)
-            if nb < 2 or not gmax > gmin:
+            if nb < 2:
                 die(f"bucket {ib + 1}: the bucket-CV grid must span at least 2 nodes")
             raw.append((gmin, gmax, (gmax - gmin) / (nb - 1), nb))
-        d1 = raw[0][2]
         for ib in range(len(raw) - 1):
-            if abs(raw[ib][2] - raw[ib + 1][2]) > GRID_ERR:
-                die("grid spacing along the bucket CV must be the same in all buckets")
             if abs(raw[ib][1] - raw[ib + 1][0]) > GRID_ERR:
                 die(f"gridmax of bucket {ib + 1} must equal gridmin of bucket {ib + 2} "
                     "(the buckets must tile the bucket CV)")
             if raw[ib + 1][0] < raw[ib][0]:
                 die("gridmin values must increase along the buckets")
-        self.gmin1, self.gmax1, self.d1 = raw[0][0], raw[-1][1], d1
-        nn = int(round((self.gmax1 - self.gmin1) / d1)) + 1
-        self.glob_per = per_b and spans_two_pi(self.gmin1, self.gmax1, d1)
+        self.gmin1, self.gmax1 = raw[0][0], raw[-1][1]
+        self.uniform = all(abs(r[2] - raw[0][2]) <= GRID_ERR for r in raw)
+        if self.uniform:                         # version 2.0: one spacing for all
+            raw = [(g0, g1, raw[0][2], nb) for g0, g1, _d, nb in raw]
+        self.dbk = [r[2] for r in raw]
+        self.glob_per = per_b and spans_two_pi(self.gmin1, self.gmax1, min(self.dbk))
+        edges = [r[0] for r in raw] + [self.gmax1]
+        self.d1, self.out_how = self._output_spacing(edges, cfg["outgrid"])
+        nn = int(round((self.gmax1 - self.gmin1) / self.d1)) + 1
         self.ngrid1 = nn - 1 if self.glob_per else nn
-        self.s1 = self.gmin1 + d1 * np.arange(self.ngrid1)
+        self.s1 = self.gmin1 + self.d1 * np.arange(self.ngrid1)
+        # the output lattice is the histogram lattice: the version-2.0 layout
+        self.same = self.uniform and self.d1 == self.dbk[0]
 
-        self.win = []                            # per bucket: Axis + global nodes
-        for ib, (gmin, gmax, _d, nb) in enumerate(raw):
-            full = per_b and spans_two_pi(gmin, gmax, d1)
+        self.win = []          # per bucket: Axis, own nodes s, output nodes onode/os
+        for ib, (gmin, gmax, d, nb) in enumerate(raw):
+            full = per_b and spans_two_pi(gmin, gmax, d)
             ns = nb - 1 if full else nb
-            ax = Axis(icvb, gmin, d1, ns, per_b, full)
-            node0 = int(round((gmin - self.gmin1) / d1))
-            gn = node0 + np.arange(ns)
+            ax = Axis(icvb, gmin, d, ns, per_b, full)
+            o0 = int(round((gmin - self.gmin1) / self.d1))
+            o1 = int(round((gmax - self.gmin1) / self.d1))
+            onode = np.arange(o0, o1 if full else o1 + 1)
+            osv = gmin + self.d1 * (onode - o0)       # unwrapped, inside the window
             if self.glob_per:
-                gn %= self.ngrid1
-            if gn.min() < 0 or gn.max() >= self.ngrid1:
+                onode = onode % self.ngrid1
+            if onode.min() < 0 or onode.max() >= self.ngrid1:
                 die(f"bucket {ib + 1}: window outside the bucket-CV lattice")
-            self.win.append(dict(ax=ax, ns=ns, full=full, gnode=gn,
-                                 s=gmin + d1 * np.arange(ns)))
+            self.win.append(dict(ax=ax, ns=ns, full=full, d=d, gmin=gmin, gmax=gmax,
+                                 s=gmin + d * np.arange(ns), onode=onode, os=osv))
+
+        # ---- histogram nodes along s1: the union of the buckets' own nodes --- #
+        if self.same:
+            self.snd = self.s1
+            for w in self.win:
+                w["gnode"] = w["onode"]
+        else:
+            span = self.gmax1 - self.gmin1
+            pos = np.concatenate([w["s"] - self.gmin1 for w in self.win])
+            if self.glob_per:
+                pos = np.mod(pos, span)
+                pos[pos > span - 1.0e-3 * min(self.dbk)] = 0.0
+            order = np.argsort(pos, kind="stable")
+            ps = pos[order]
+            newg = np.concatenate([[True], np.diff(ps) > 1.0e-3 * min(self.dbk)])
+            grp = np.cumsum(newg) - 1
+            idx = np.empty(pos.size, dtype=np.int64)
+            idx[order] = grp
+            self.snd = self.gmin1 + ps[newg]
+            off = 0
+            for w in self.win:
+                w["gnode"] = idx[off:off + w["ns"]]
+                off += w["ns"]
+        self.nnd = self.snd.size
+        dd = np.diff(self.snd)
+        self.snd_uniform = self.same or (dd.size > 0 and np.ptp(dd) <= 1.0e-9 * max(1.0, dd[0]))
 
         # ---- other CVs: the same grid in every bucket ----------------------- #
         self.others = []
@@ -808,6 +862,52 @@ class Layout:
             stride *= n
         self.nt = stride                         # bins of the other CVs
         self.dvol = float(np.prod([a.d for a in self.others])) if self.others else 1.0
+
+    def _output_spacing(self, edges, outgrid: float):
+        """Spacing d_out of the output lattice, with every bucket edge on a node."""
+        span = edges[-1] - edges[0]
+        off = [e - edges[0] for e in edges[1:]]
+        dmin = min(self.dbk)
+
+        def on_lattice(d):
+            return all(abs(o / d - round(o / d)) * d <= GRID_ERR for o in off)
+
+        if outgrid > 0.0:
+            d = span / max(1, int(round(span / outgrid)))
+            if not on_lattice(d):
+                die(f"OUTGRID {outgrid:g}: the bucket edges {', '.join(f'{e:g}' for e in edges)}"
+                    " are not all on a lattice of this spacing")
+            if self.uniform and abs(d - self.dbk[0]) <= GRID_ERR:
+                return self.dbk[0], "OUTGRID (= the common bucket spacing)"
+            how = "OUTGRID"
+            if d > dmin + GRID_ERR:
+                how += " (coarser than the finest bucket spacing)"
+            return d, how
+        if self.uniform:
+            return self.dbk[0], "the common bucket spacing"
+        tol = 1.0e-9 * max(1.0, span)           # round-off of the edges' differences
+
+        def fgcd(x, y):                         # greatest common divisor of two lengths
+            x, y = max(x, y), min(x, y)
+            while y > tol:
+                r = math.fmod(x, y)
+                if r < tol or y - r < tol:
+                    return y
+                x, y = y, r
+            return 0.0
+        G = off[0]
+        for o in off[1:]:
+            G = fgcd(G, o)
+        if G <= 0.0:
+            die("the bucket edges along the bucket CV are too close to each other")
+        m = max(1, math.ceil(G / dmin - 1.0e-9))
+        d = span / int(round(span * m / G))
+        if not on_lattice(d) or span / d + 1 > MAX_OUT_NODES:
+            die("the buckets have different spacings along the bucket CV and no output "
+                f"lattice of at most {MAX_OUT_NODES} nodes holds all the bucket edges "
+                f"({', '.join(f'{e:g}' for e in edges)}); give one with OUTGRID d")
+        return d, ("the largest spacing <= the finest bucket spacing with every bucket "
+                   "edge on a node")
 
     def other(self, icv: int) -> Axis:
         for a in self.others:
@@ -1199,7 +1299,7 @@ def fit_bucket(ib: int, cfg: dict, lay: Layout, tot: dict) -> dict:
     """F_h(s1) from the marginal, its errors, and the fit with its mean force."""
     w = lay.win[ib]
     s, ns, circ = w["s"], w["ns"], w["full"]
-    d = lay.d1
+    d = w["d"]
     kt = KB * cfg["t_ext"]
     W = np.asarray(tot["marg"], dtype=np.float64)          # (nblk1, ns)
     nb1 = W.shape[0]
@@ -1251,27 +1351,55 @@ def fit_bucket(ib: int, cfg: dict, lay: Layout, tot: dict) -> dict:
         c, chi2 = bas.fit(xf, yf, sf)
         if c is None:
             die(f"bucket {ib + 1}: Gaussian fit failed")
-        ffit[rng], dfit[rng] = bas.eval(c, s[rng])
-        for b in range(nb1):
-            cj, _ = bas.fit(xf, Fj[b, used], sf)
-            ffit_j[b, rng], dfit_j[b, rng] = bas.eval(cj, s[rng])
+        cjs = [bas.fit(xf, Fj[b, used], sf)[0] for b in range(nb1)]
+
+        def ev(x):
+            f, df = bas.eval(c, x)
+            fj, dfj = np.zeros((nb1, x.size)), np.zeros((nb1, x.size))
+            for b in range(nb1):
+                fj[b], dfj[b] = bas.eval(cjs[b], x)
+            return f, df, fj, dfj
         rep.update(K=K, nbasis=bas.nb, chi2=chi2, dof=max(1, nfit - bas.nb - 1),
                    reduced=reduced)
+        ffit[rng], dfit[rng], ffit_j[:, rng], dfit_j[:, rng] = ev(s[rng])
     else:
         if nfit <= (3 if circ else SPLINE_K):
             die(f"bucket {ib + 1}: need more than {SPLINE_K} sampled nodes for the spline")
-        f, df = _spline(xf, yf, circ)
-        ffit[rng], dfit[rng] = f(s[rng]), df(s[rng])
-        for b in range(nb1):
-            f, df = _spline(xf, Fj[b, used], circ)
-            ffit_j[b, rng], dfit_j[b, rng] = f(s[rng]), df(s[rng])
+        spl = _spline(xf, yf, circ)
+        splj = [_spline(xf, Fj[b, used], circ) for b in range(nb1)]
+
+        def ev(x):
+            fj = np.array([sj[0](x) for sj in splj])
+            dfj = np.array([sj[1](x) for sj in splj])
+            return spl[0](x), spl[1](x), fj, dfj
+        ffit[rng], dfit[rng], ffit_j[:, rng], dfit_j[:, rng] = ev(s[rng])
     var_df = (nb1 - 1) / nb1 * np.sum((dfit_j - dfit_j.mean(0)) ** 2, axis=0)
     sig_df = np.sqrt(var_df)
     in_rng = np.zeros(ns, dtype=bool)
     in_rng[rng] = True
+    # ---- the fit on the output lattice: the nodes inside the fit range ------ #
+    lo, hi = s[klo], s[khi]
+    os_, og = w["os"], w["onode"]
+    if circ:
+        sel = np.ones(og.size, dtype=bool)
+    else:
+        tol = 1.0e-6 * d
+        sel = (os_ >= lo - tol) & (os_ <= hi + tol)
+    xo = np.clip(os_[sel], lo, hi) if not circ else os_[sel]
+    if lay.same:                       # output nodes = window nodes: no re-evaluation
+        ko = np.flatnonzero(sel)
+        of, odf, ofj, odfj = ffit[ko], dfit[ko], ffit_j[:, ko], dfit_j[:, ko]
+        ovar = var_df[ko]
+    else:
+        of, odf, ofj, odfj = ev(xo)
+        ovar = (nb1 - 1) / nb1 * np.sum((odfj - odfj.mean(0)) ** 2, axis=0)
+    upper = np.zeros(xo.size, dtype=bool)
+    if not circ:
+        upper = np.abs(os_[sel] - w["gmax"]) <= GRID_ERR
+    out = dict(og=og[sel], s=xo, f=of, df=odf, fj=ofj, dfj=odfj, var_df=ovar, upper=upper)
     return dict(s=s, P=P, F=F, sig=sig, used=used, ffit=ffit, dfit=dfit, ffit_j=ffit_j,
                 dfit_j=dfit_j, sig_df=sig_df, var_df=var_df, in_rng=in_rng, neff=neff,
-                rep=rep)
+                rep=rep, ev=ev, lo=lo, hi=hi, circ=circ, out=out)
 
 
 def write_bucket_files(folder: Path, cfg: dict, fb: dict) -> None:
@@ -1307,8 +1435,8 @@ class Stitcher:
         self.nbk = np.zeros(n, dtype=int)
         contrib = [[] for _ in range(n)]
         for ib, fb in enumerate(fits):
-            for k in np.flatnonzero(fb["in_rng"]):
-                contrib[lay.win[ib]["gnode"][k]].append((ib, int(k)))
+            for j, ig in enumerate(fb["out"]["og"]):
+                contrib[ig].append((ib, j))
         self.dfa = np.zeros(n)
         self.dfa_j = np.zeros((nb1, n))
         self.dfn = np.zeros(n)
@@ -1320,42 +1448,41 @@ class Stitcher:
             self.mask[ig] = True
             self.nbk[ig] = len(cl)
             wsum = 0.0
-            for ib, k in cl:
-                fb = fits[ib]
-                df = fb["dfit"][k]
-                wk = 1.0 / max(fb["var_df"][k], 1.0e-12 * (1.0 + df * df))
+            for ib, j in cl:
+                o = fits[ib]["out"]
+                df = o["df"][j]
+                wk = 1.0 / max(o["var_df"][j], 1.0e-12 * (1.0 + df * df))
                 wsum += wk
                 self.dfa[ig] += wk * df
-                self.dfa_j[:, ig] += wk * fb["dfit_j"][:, k]
+                self.dfa_j[:, ig] += wk * o["dfj"][:, j]
             self.dfa[ig] /= wsum
             self.dfa_j[:, ig] /= wsum
             # no averaging: the bucket whose window starts at this node
             pick = cl[0]
-            for ib, k in cl:
-                upper_edge = (not lay.win[ib]["full"]) and k == lay.win[ib]["ns"] - 1
-                if not upper_edge:
-                    pick = (ib, k)
+            for ib, j in cl:
+                if not fits[ib]["out"]["upper"][j]:
+                    pick = (ib, j)
                     break
-            ib, k = pick
-            self.dfn[ig] = fits[ib]["dfit"][k]
-            self.dfn_j[:, ig] = fits[ib]["dfit_j"][:, k]
-        # exact increments of the fits over interval (ig-1, ig)
+            ib, j = pick
+            self.dfn[ig] = fits[ib]["out"]["df"][j]
+            self.dfn_j[:, ig] = fits[ib]["out"]["dfj"][:, j]
+        # exact increments of the fits over interval (ig-1, ig) of the output lattice
         self.inc_w = np.zeros(n)
         self.inc = np.zeros(n)
         self.inc_j = np.zeros((nb1, n))
         for ib, fb in enumerate(fits):
-            win = lay.win[ib]
-            ks = np.flatnonzero(fb["in_rng"])
-            for k in ks:
-                if k > ks[0]:
-                    kp = k - 1
-                elif win["full"]:
-                    kp = win["ns"] - 1
+            o = fb["out"]
+            m = o["og"].size
+            for j in range(m):
+                if j > 0:
+                    jp = j - 1
+                elif fb["circ"]:
+                    jp = m - 1
                 else:
                     continue
-                ig = win["gnode"][k]
-                dv = fb["ffit"][k] - fb["ffit"][kp]
-                dvj = fb["ffit_j"][:, k] - fb["ffit_j"][:, kp]
+                ig = o["og"][j]
+                dv = o["f"][j] - o["f"][jp]
+                dvj = o["fj"][:, j] - o["fj"][:, jp]
                 vj = (nb1 - 1) / nb1 * np.sum((dvj - dvj.mean()) ** 2)
                 wk = 1.0 / max(vj, 1.0e-12 * (1.0 + dv * dv))
                 self.inc_w[ig] += wk
@@ -1539,10 +1666,67 @@ def _merged_lse(lay, alpha, tu, p, fac, keep, ng):
     return _group_lse(v, gm, ng)
 
 
+def profiles_on_nodes(lay: Layout, fits: list, st: Stitcher, prof: dict):
+    """F1d and its jackknife samples at the histogram nodes snd, and their mask.
+
+    A node on the output lattice takes the profile there.  Any other node s
+    (inside the fit range of its bucket h) takes it from the nearest output
+    node a inside that range: F1d(s) = F1d(a) + F_fit,h(s) - F_fit,h(a).
+    """
+    if lay.same:
+        return prof, st.mask
+    n = lay.nnd
+    nodes_of = [[] for _ in range(n)]
+    for ib, w in enumerate(lay.win):
+        for k, ig in enumerate(w["gnode"]):
+            nodes_of[ig].append((ib, k))
+    res = {m: dict(F=np.full(n, np.nan), Fj=np.full((prof[m]["Fj"].shape[0], n), np.nan))
+           for m in prof}
+    mask = np.zeros(n, dtype=bool)
+    d1 = lay.d1
+    for ig in range(n):
+        for ib, k in nodes_of[ig]:
+            fb, w = fits[ib], lay.win[ib]
+            tol = 1.0e-6 * w["d"]
+            x = float(w["s"][k])
+            if not fb["circ"] and not (fb["lo"] - tol <= x <= fb["hi"] + tol):
+                continue
+            u = (x - w["gmin"]) / d1
+            on = abs(u - round(u)) < 1.0e-6
+            cands = [int(round(u))] if on else sorted(
+                (int(math.floor(u)), int(math.floor(u)) + 1), key=lambda a: abs(a - u))
+            for a in cands:
+                xa = w["gmin"] + a * d1
+                if not fb["circ"] and not (fb["lo"] - tol <= xa <= fb["hi"] + tol):
+                    continue
+                if a < 0 or (a >= w["onode"].size and not fb["circ"]):
+                    continue
+                ga = int(w["onode"][a % w["onode"].size])
+                if not st.mask[ga]:
+                    continue
+                if on:
+                    dv, dvj = 0.0, 0.0
+                else:
+                    xx = np.array([x, xa])
+                    if not fb["circ"]:
+                        xx = np.clip(xx, fb["lo"], fb["hi"])
+                    f, _, fj, _ = fb["ev"](xx)
+                    dv, dvj = f[0] - f[1], fj[:, 0] - fj[:, 1]
+                for m in prof:
+                    res[m]["F"][ig] = prof[m]["F"][ga] + dv
+                    res[m]["Fj"][:, ig] = prof[m]["Fj"][:, ga] + dvj
+                mask[ig] = True
+                break
+            if mask[ig]:
+                break
+    return res, mask
+
+
 def nd_outputs(cfg: dict, lay: Layout, hists: list, tots: list, st: Stitcher,
-               prof: dict) -> None:
+               prof: dict, fits: list) -> None:
     t0 = time.time()
-    n = lay.ngrid1
+    prof, ndmask = profiles_on_nodes(lay, fits, st, prof)
+    n = lay.nnd
     nt, nbn = lay.nt, cfg["ndblocks"]
     alpha = cfg["t_ext"] / cfg["t_phys"]
     kte, ktp = KB * cfg["t_ext"], KB * cfg["t_phys"]
@@ -1566,18 +1750,25 @@ def nd_outputs(cfg: dict, lay: Layout, hists: list, tots: list, st: Stitcher,
     fmin = np.inf
 
     fname = Path.cwd() / "free_energy_nD.bin"
-    hdr = 56 + 32 * lay.ncv
+    explicit = not lay.snd_uniform   # s1 nodes not uniform: format version 2
+    hdr = 56 + 32 * lay.ncv + (8 * n if explicit else 0)
 
     def header(fh, fminv):
         fh.seek(0)
         fh.write(b"BRNDF001")
-        fh.write(struct.pack("<4i3d", 1, lay.ncv, lay.icvb + 1, 0, cfg["t_ext"],
-                             cfg["t_phys"], fminv))
+        fh.write(struct.pack("<4i3d", 2 if explicit else 1, lay.ncv, lay.icvb + 1, 0,
+                             cfg["t_ext"], cfg["t_phys"], fminv))
         for a in lay.others:
             fh.write(struct.pack("<4i2d", a.cv + 1, a.n, int(a.circ), 0, a.gmin, a.d))
-        fh.write(struct.pack("<4i2d", lay.icvb + 1, n, int(lay.glob_per), 0,
-                             lay.gmin1, lay.d1))
+        if explicit:
+            fh.write(struct.pack("<4i2d", lay.icvb + 1, n, int(lay.glob_per), 1,
+                                 float(lay.snd[0]), 0.0))
+        else:
+            fh.write(struct.pack("<4i2d", lay.icvb + 1, n, int(lay.glob_per), 0,
+                                 lay.gmin1, lay.d1 if lay.same else lay.dbk[0]))
         fh.write(struct.pack("<q", nt * n))
+        if explicit:
+            fh.write(np.asarray(lay.snd, dtype="<f8").tobytes())
 
     with open(fname, "wb") as fh:
         header(fh, 0.0)
@@ -1585,7 +1776,7 @@ def nd_outputs(cfg: dict, lay: Layout, hists: list, tots: list, st: Stitcher,
         for ig in range(n):
             row = np.full(nt, np.nan)
             pieces = []
-            if st.mask[ig]:
+            if ndmask[ig]:
                 for ib, k in nodes_of[ig]:
                     bidx, t, w = hists[ib].node(k)
                     wall = float(tots[ib]["marg"][:, k].sum())
@@ -1644,7 +1835,7 @@ def nd_outputs(cfg: dict, lay: Layout, hists: list, tots: list, st: Stitcher,
 
     # ---- T_phys projection of each F1d profile --------------------------------- #
     cols = ["NOAVG", "AVG"] + ([cfg["stitch"]] if cfg["stitch"] in ("EXACT", "HYBRID") else [])
-    ok = st.mask & have
+    ok = ndmask & have
     if not ok.any():
         print(" WARNING: no node with n-D data: T_phys projection not written")
         return
@@ -1686,7 +1877,7 @@ def nd_outputs(cfg: dict, lay: Layout, hists: list, tots: list, st: Stitcher,
                 out += f"   {_fmt(res[m][0][i])}   {_fmt(res[m][1][i], 14)}"
             return out + f"   {_fmt(fc[0][i])}   {_fmt(fc[1][i])}\n"
         for i in range(n):
-            fh.write(prow(i, lay.s1[i]))
+            fh.write(prow(i, lay.snd[i]))
         if lay.glob_per:
             fh.write(prow(0, lay.gmax1))
     print(f" (Info) projection at T_phys = {cfg['t_phys']} K -> fes_along_bucket_phys.dat")
@@ -1705,7 +1896,7 @@ def nd_outputs(cfg: dict, lay: Layout, hists: list, tots: list, st: Stitcher,
     for i in np.flatnonzero(ok):
         vals = "".join(f"   F_{m.lower()} = {res[m][0][i]:12.6f} +- {res[m][1][i]:9.4f}"
                        for m in cols)
-        print(f"   bin {i + 1:6d}   s = {lay.s1[i]:12.6f}{vals}")
+        print(f"   bin {i + 1:6d}   s = {lay.snd[i]:12.6f}{vals}")
 
     # ---- 2D surfaces ------------------------------------------------------------- #
     for c in c2list:
@@ -1751,7 +1942,8 @@ def nd_outputs(cfg: dict, lay: Layout, hists: list, tots: list, st: Stitcher,
                      f"{cfg['stitch']} with the other CVs' bins merged 2 at a time\n")
             for i1 in range(n + (1 if lay.glob_per else 0)):
                 i = i1 % n
-                s = lay.gmin1 + i1 * lay.d1
+                s = lay.gmin1 + i1 * lay.d1 if lay.same else \
+                    (lay.snd[i1] if i1 < n else lay.gmax1)
                 for j in range(nout2):
                     jj = j % n2
                     s2 = ax.gmin + j * ax.d
@@ -1803,7 +1995,7 @@ def _print_bucket_report(ib: int, cfg: dict, lay: Layout, tot: dict, fb: dict,
     nfr = int(tot["nfr"].sum())
     nout = int(tot["nout"].sum())
     print(f"    histogram: frames {tot['t_min']}..{tot['t_max']}, {nfr} inside the window "
-          f"({ns} nodes), {tot['how']}, {tot['time']:.2f} s")
+          f"({ns} nodes, d = {lay.win[ib]['d']:.6g}), {tot['how']}, {tot['time']:.2f} s")
     if lay.ncv > 1:
         print(f"    n-D histogram: {lay.ncv} CVs, {ns} x {lay.nt} bins x {cfg['ndblocks']} blocks, "
               f"{tot['nent']} non-empty, {'disk' if h.on_disk else 'memory'} mode"
@@ -1862,9 +2054,19 @@ def main(argv: list[str] | None = None) -> int:
         fit_txt += f" K={cfg['fit_k'] or 'default (sampled nodes/2)'} r={cfg['fit_r']}"
     print(f"  FIT {fit_txt}   STITCH {cfg['stitch']}   BLOCKS {cfg['blocks']}   "
           f"NDBLOCKS {cfg['ndblocks']}")
-    print(f"  bucket CV lattice: {lay.ngrid1} nodes, s1 = {lay.gmin1:.6g} .. "
-          f"{lay.s1[-1]:.6g}, d = {lay.d1:.6g}"
+    if lay.uniform:
+        print(f"  bucket CV: all buckets have the spacing d = {lay.dbk[0]:.6g}")
+    else:
+        print("  bucket CV: spacing per bucket: "
+              + ", ".join(f"{d:.6g}" for d in lay.dbk))
+    print(f"  output lattice (fes_along_bucket.dat): {lay.ngrid1} nodes, s1 = "
+          f"{lay.gmin1:.6g} .. {lay.s1[-1]:.6g}, d_out = {lay.d1:.6g}"
           + ("  (full 2*pi circle)" if lay.glob_per else ""))
+    print(f"    d_out: {lay.out_how}")
+    if not lay.same:
+        print(f"  histogram nodes along s1 (n-D, T_phys, 2D outputs): {lay.nnd} "
+              "(the union of the buckets' own nodes"
+              + ("" if lay.snd_uniform else "; not uniform") + ")")
     for a in lay.others:
         print(f"  CV {a.cv + 1} grid: {a.n} nodes from {a.gmin:.6g}, d = {a.d:.6g}"
               + ("  (full 2*pi circle)" if a.circ else ""))
@@ -1949,7 +2151,7 @@ def main(argv: list[str] | None = None) -> int:
         write_profiles(cfg, lay, st, prof)
         if lay.ncv > 1:
             print("=" * 70)
-            nd_outputs(cfg, lay, hists, tots, st, prof)
+            nd_outputs(cfg, lay, hists, tots, st, prof, fits)
         elif cfg["print2d"]:
             print(" Warning! PRINT2D needs ncv > 1")
     finally:

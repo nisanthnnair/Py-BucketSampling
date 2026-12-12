@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests of bucket_reweight.py (Py-BucketSampling version 2.0).
+# Tests of bucket_reweight.py (Py-BucketSampling version 2.1).
 #
 #   tests/run_tests.sh [WORKDIR]        (default WORKDIR: tests/work)
 #
@@ -8,6 +8,8 @@
 #    real WT-MetaD on the bucket CV and walls outside each window.
 # 2. FIT SPLINE and FIT GAUSS on both; check_synthetic.py --strict compares
 #    every 1D profile (T_ext and T_phys) with the truth.
+# 2b. A different spacing in each bucket along the bucket CV (version 2.1),
+#    both fits, checked against the truth in the same way.
 # 3. The same run with MPI (if mpirun + mpi4py exist), with local processes,
 #    and in disk mode (MEMLIMIT tiny): the text outputs must be identical.
 # Needs numpy, scipy, numba (generator and vbias kernel); mpi4py optional.
@@ -39,6 +41,35 @@ for c in 3cv tors; do
     run "$d" in_gauss.inp "$d/gauss"
     for m in spline gauss; do
         "$PY" "$HERE/check_synthetic.py" "$d" "$d/$m" --strict || fail=1
+    done
+done
+
+# ---- a different spacing in each bucket along the bucket CV (version 2.1) ---------
+nonuni() {   # nonuni INPUT OUTPUT SPACING...
+    local inp=$1 outp=$2; shift 2
+    "$PY" - "$inp" "$outp" "$@" <<'PYEOF'
+import sys
+inp, outp, sp = sys.argv[1], sys.argv[2], [float(x) for x in sys.argv[3:]]
+L = open(inp).read().splitlines()
+k = 0
+for i in range(1, len(L)):
+    if L[i - 1].startswith("W") and k < len(sp):
+        g = L[i].split()
+        L[i] = f"  {g[0]} {g[1]} {sp[k]:.10f}"
+        k += 1
+open(outp, "w").write("\n".join(L) + "\n")
+PYEOF
+}
+for c in 3cv tors; do
+    d=$W/syn_$c
+    if [ $c = 3cv ]; then spc="0.04 0.05 0.1 0.08"
+    else spc=$("$PY" -c "import math; print(*(math.pi/k for k in (24, 18, 12, 30)))"); fi
+    for m in spline gauss; do
+        src=$d/bucketsampling.inp; [ $m = gauss ] && src=$d/in_gauss.inp
+        nonuni "$src" "$d/in_nu_$m.inp" $spc
+        run "$d" "in_nu_$m.inp" "$d/nu_$m"
+        grep -q "spacing per bucket" "$d/log_nu_$m.txt" || { echo "FAILED: spacings not per bucket"; fail=1; }
+        "$PY" "$HERE/check_synthetic.py" "$d" "$d/nu_$m" --strict || fail=1
     done
 done
 

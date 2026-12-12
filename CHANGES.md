@@ -1,3 +1,25 @@
+# Changes in Py-BucketSampling version 2.1
+
+## New
+
+1. **Different grid spacings along the bucket CV.** Each bucket can have its own `dgrid` along the bucket CV, with its η_L and η_U unchanged. Version 2.0 stopped with `grid spacing along the bucket CV must be the same in all buckets`.
+   - A bucket's histogram, P_h, F_h, the fit and its jackknife refits use the bucket's own nodes η_L + k·d_i.
+   - Stitching uses one **output lattice** that contains every bucket edge. Each fit, a Gaussian/von Mises sum or a spline, gives F_fit(s) and dF/ds at any s, and is evaluated at the output nodes inside its fit range. All stitched profiles (`F_noavg`, `F_avg`, `F_exact`, `F_hybrid`) are built there in the same way as before.
+   - The spacing of the output lattice is set in this order:
+     1. `OUTGRID d`, if given;
+     2. the common bucket spacing, if all buckets share one;
+     3. otherwise, the largest spacing ≤ the finest bucket spacing that puts every edge on a node.
+   - The n-D, T_phys and 2D outputs use the union of the buckets' own nodes along s1. There, F1d(s) = F1d(a) + F_fit(s) − F_fit(a), from the nearest output node a.
+2. **Keyword `OUTGRID d`.** It sets the spacing of the output lattice. Use it to keep the output nodes fixed while the bucket spacings change (a grid-spacing study).
+3. **`free_energy_nD.bin` format version 2,** written only when the s1 nodes are not uniform. The bucket-CV axis record has flag 1 at offset 12 and dx = 0. Its n node values follow the int64 `nvalues`. `read_nd.py` reads versions 1 and 2.
+4. **Tests.** `check_synthetic.py` interpolates the truth to the s1 values of the outputs, and `run_tests.sh` adds runs with a different spacing in each bucket.
+
+## Unchanged
+
+- With one spacing in all buckets, every output is byte-identical to version 2.0. This was checked on both synthetic cases with `FIT SPLINE` and `FIT GAUSS`.
+
+---
+
 # Changes in Py-BucketSampling version 2.0
 
 Version 2.0 is a rewrite of steps 3–5 of `bucket_reweight.py`: the probability, the fit and the stitching. The c(t) and V_bias kernels (steps 1–2) are unchanged. The methods follow the Fortran code `bucket_reweight_nobias` version 2.3.
